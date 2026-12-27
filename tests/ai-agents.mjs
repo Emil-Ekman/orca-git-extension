@@ -106,7 +106,7 @@ const said = (p) => p.then((r) => r, (e) => ({ error: e.message }))
 const EXPECT_ARGS = {
   claude: ['-p', '--output-format', 'text'],
   codex: ['exec', '--skip-git-repo-check', '-'],
-  opencode: ['run', '--agent', 'git-control-answer'],
+  opencode: ['run', '--standalone', '--agent', 'git-control-answer'],
   copilot: ['-s', '--no-color', '--available-tools=', '--deny-tool=shell', '--deny-tool=write', '--deny-tool=url', '--deny-tool=memory', '--disable-builtin-mcps', '--no-custom-instructions', '--no-ask-user']
 }
 const NAMES = { claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', copilot: 'Copilot' }
@@ -130,6 +130,7 @@ function checkRun(label, agent, r, { cwd, part = PROMPT_PART } = {}) {
     } else ok(path.resolve(run.cwd).toLowerCase() === path.resolve(repo).toLowerCase(), `${label}: ${agent} runs in the repository as before`, run.cwd)
   }
   if (agent === 'opencode') {
+    ok(run.args.includes('--standalone'), `${label}: opencode runs its own server, since a background one keeps the agents it started with and would not find the custom one`, JSON.stringify(run.args))
     let cfg = null
     try {
       cfg = JSON.parse(run.env.OPENCODE_CONFIG_CONTENT)

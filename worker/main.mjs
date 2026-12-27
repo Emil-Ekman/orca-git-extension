@@ -1742,10 +1742,12 @@ const COPILOT_NO_TOOLS = ['--available-tools=', '--deny-tool=shell', '--deny-too
 const AI = {
   claude: { bin: 'claude', args: ['-p', '--output-format', 'text'], shell: false, name: 'Claude Code', session: (p) => `claude "${p}"` },
   codex: { bin: 'codex', args: ['exec', '--skip-git-repo-check', '-'], shell: process.platform === 'win32', name: 'Codex', session: (p) => `codex "${p}"` },
-  // `opencode run` reads the message from stdin; `opencode <folder>` opens that folder, so a session's prompt is --prompt
+  // `opencode run` reads the message from stdin; `opencode <folder>` opens that folder, so a session's prompt is --prompt.
+  // --standalone: a server of this very run must read the inline config — an opencode service already
+  // running keeps the agents it started with, and the custom one comes back not found
   opencode: {
     bin: 'opencode',
-    args: ['run', '--agent', 'git-control-answer'],
+    args: ['run', '--standalone', '--agent', 'git-control-answer'],
     env: { OPENCODE_CONFIG_CONTENT: OPENCODE_ANSWER, NO_COLOR: '1' },
     ownFolder: true,
     shell: process.platform === 'win32',
