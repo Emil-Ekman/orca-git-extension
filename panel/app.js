@@ -527,7 +527,7 @@ function dialog({ title, message, content, fields = [], ok = t('OK'), danger = f
         else if (f.type === 'textarea') el = h('textarea', { placeholder: f.placeholder || '' }, f.value || '')
         else el = h('input', { type: 'text', value: f.value || '', placeholder: f.placeholder || '', spellcheck: 'false', autocomplete: 'off' })
         // suggestions: a list under the field, filtered as the person types
-        const box = f.suggestions?.length ? combo(el, f.suggestions) : el
+        const box = f.suggestions?.length ? combo(el, f.suggestions, f.combo) : el
         form.append(h('div', { class: 'field' }, h('label', null, f.label), box, f.hint && h('div', { class: 'hint' }, f.hint)))
       }
       inputs[f.key] = el
@@ -6821,11 +6821,18 @@ async function checkoutCommit(hash) {
   checkout(hash, { detach: true })
 }
 async function newBranch(start) {
+  // Start from a branch, remote branch, tag or commit: pick one from the list or type any ref.
+  const refs = await Promise.resolve(refsForView()).catch(() => null)
+  const cur = state.status?.branch
+  const starts = [{ value: 'HEAD', detail: t('Current commit') }]
+  for (const b of refs?.local || []) starts.push({ value: b.name, detail: b.current || b.branch === cur ? t('Current branch') : t('Branch') })
+  for (const b of refs?.remote || []) starts.push({ value: b.name, detail: t('Remote branch') })
+  for (const x of refs?.tags || []) if (x.name.startsWith('tags/')) starts.push({ value: x.name, detail: t('Tag') })
   const r = await dialog({
     title: t('New branch'),
     fields: [
       { key: 'name', label: t('Branch name'), placeholder: 'feature/my-change' },
-      { key: 'start', label: t('Start from'), value: start || '', placeholder: 'HEAD' },
+      { key: 'start', label: t('Start from'), value: start || '', placeholder: 'HEAD', suggestions: starts, combo: { allOnFocus: true, empty: t('No match') } },
       { key: 'checkout', label: t('Switch to it'), type: 'check', value: true }
     ],
     ok: t('Create')
