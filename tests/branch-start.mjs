@@ -367,7 +367,12 @@ try {
   console.log('FAIL', e.stack)
 } finally {
   await browser?.close()
-  rmSync(W, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+  await sleep(500) // a Git process the worker started may still hold the folder for a moment
+  try {
+    rmSync(W, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+  } catch (e) {
+    console.log('note: the test folder is left behind:', e.code)
+  }
 }
 const failed = results.filter(([p]) => !p).length
 console.log(failed ? `${failed} failed` : `all ${results.length} passed`)
