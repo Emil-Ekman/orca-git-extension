@@ -8478,6 +8478,28 @@ const AI_AGENTS = [
   { id: 'opencode', name: 'OpenCode', available: true },
   { id: 'copilot', name: 'Copilot', available: true }
 ]
+/** An agent in a picker: its name, or that it was not found */
+const agentLabel = (a) => (a.available ? a.name : t('{name} (not found on PATH)', { name: a.name }))
+/** Under an agent picker, when an agent was not found: what to do, and Refresh, which looks again. */
+function agentNote(load) {
+  const el = h('div', { class: 'dim ai-agent-note' })
+  el.style.display = 'none'
+  return {
+    el,
+    load: () => load(false),
+    show(agents) {
+      clear(el)
+      const missing = agents.some((a) => !a.available)
+      el.style.display = missing ? '' : 'none'
+      if (missing)
+        el.append(
+          h('span', null, t('Not found on PATH: install it, or restart Orca if you installed it after Orca started.')),
+          ' ',
+          h('button', { type: 'button', class: 'btn sm', onClick: () => load(true) }, icon('refresh', 12), t('Refresh'))
+        )
+    }
+  }
+}
 /** The worker's agent list, and the agent to start with: the chosen one, or when it is not installed the first that is. */
 const agentChoice = (r, chosen = r.agent) => ({ agents: r.agents, agent: r.agents.some((a) => a.id === chosen && a.available) ? chosen : r.agents.find((a) => a.available)?.id || chosen })
 
@@ -8492,15 +8514,19 @@ async function aiCommitModal({ staged, total, onUse, onCommit }) {
   const agentSel = h('select', { onChange: () => request('ai.settings', { agent: agentSel.value }).catch(() => {}) })
   const fillAgents = () => {
     clear(agentSel)
-    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, a.available ? a.name : t('{name} (not installed)', { name: a.name })))
+    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, agentLabel(a)))
+    note.show(agents)
   }
+  const note = agentNote((fresh) =>
+    request('ai.settings', fresh ? { fresh: true } : {}, 20000)
+      .then((r) => {
+        ;({ agents, agent } = agentChoice(r))
+        fillAgents()
+      })
+      .catch(() => {})
+  )
   fillAgents()
-  request('ai.settings', {}, 20000)
-    .then((r) => {
-      ;({ agents, agent } = agentChoice(r))
-      fillAgents()
-    })
-    .catch(() => {})
+  note.load()
 
   const scopeSel = h(
     'select',
@@ -8577,7 +8603,7 @@ async function aiCommitModal({ staged, total, onUse, onCommit }) {
     'div',
     { class: 'dialog ai-dialog', role: 'dialog', 'aria-label': t('Generate commit message') },
     h('div', { class: 'ai-title' }, h('div', null, h('h3', null, t('Generate commit message')), h('p', null, t('An AI agent reads your diff and drafts a message. Nothing is committed until you choose.')))),
-    h('div', { class: 'ai-row' }, h('div', { class: 'field grow' }, h('label', null, t('Agent')), agentSel), h('div', { class: 'field grow' }, h('label', null, t('Changes')), scopeSel)),
+    h('div', { class: 'ai-row' }, h('div', { class: 'field grow' }, h('label', null, t('Agent')), agentSel, note.el), h('div', { class: 'field grow' }, h('label', null, t('Changes')), scopeSel)),
     h('div', { class: 'field' }, h('label', null, t('Instructions')), instructions),
     h('div', { class: 'field' }, h('div', { class: 'ai-msg-head' }, h('label', null, t('Message')), genBtn), aiWrap(result)),
     status,
@@ -8634,12 +8660,16 @@ async function localReviewModal({ source, target, staged = false, onNext } = {})
   const agentSel = h('select', { onChange: () => request('ai.settings', { agent: agentSel.value, review: true }).catch(() => {}) })
   const fillAgents = () => {
     clear(agentSel)
-    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, a.available ? a.name : t('{name} (not installed)', { name: a.name })))
+    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, agentLabel(a)))
+    note.show(agents)
   }
+  const note = agentNote((fresh) =>
+    request('ai.settings', fresh ? { fresh: true } : {}, 20000)
+      .then((r) => (({ agents, agent } = agentChoice(r, r.reviewAgent)), fillAgents()))
+      .catch(() => {})
+  )
   fillAgents()
-  request('ai.settings', {}, 20000)
-    .then((r) => (({ agents, agent } = agentChoice(r, r.reviewAgent)), fillAgents()))
-    .catch(() => {})
+  note.load()
   const instructions = h('textarea', { rows: 2, placeholder: t('Optional, e.g. "Write in Thai", "Focus on security", "We use React Query"') })
   instructions.value = prefs.instructions || ''
   const out = h('div', { class: 'local-review-out' }, h('div', { class: 'dim local-review-empty' }, icon('sparkle', 14), t('The review of {what} appears here. Nothing is posted anywhere.', { what })))
@@ -8703,7 +8733,7 @@ async function localReviewModal({ source, target, staged = false, onNext } = {})
     'div',
     { class: 'dialog ai-dialog local-review-dialog', role: 'dialog' },
     h('div', { class: 'ai-title' }, h('span', { class: 'ai-badge' }, icon('sparkle', 14)), h('div', null, h('h3', null, staged ? t('Review your changes with AI') : t('Review with AI before the merge request')), h('p', null, staged ? t('Before you commit: the staged changes, or every change when nothing is staged') : t('{source} → {target}: the changes the merge request will show', { source: source || state.status?.branch, target })))),
-    h('div', { class: 'ai-row' }, h('div', { class: 'field grow' }, h('label', null, t('Agent')), agentSel)),
+    h('div', { class: 'ai-row' }, h('div', { class: 'field grow' }, h('label', null, t('Agent')), agentSel, note.el)),
     h('div', { class: 'field' }, h('label', null, t('Instructions')), instructions),
     h('div', { class: 'field' }, h('div', { class: 'ai-msg-head' }, h('label', { class: 'row' }, t('Review'), verdictEl), genBtn), out),
     status,
@@ -9975,12 +10005,16 @@ async function aiReviewModal(it) {
   const agentSel = h('select', { onChange: () => request('ai.settings', { agent: agentSel.value, review: true }).catch(() => {}) })
   const fillAgents = () => {
     clear(agentSel)
-    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, a.available ? a.name : t('{name} (not installed)', { name: a.name })))
+    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, agentLabel(a)))
+    note.show(agents)
   }
+  const note = agentNote((fresh) =>
+    request('ai.settings', fresh ? { fresh: true } : {}, 20000)
+      .then((r) => (({ agents, agent } = agentChoice(r, r.reviewAgent)), fillAgents()))
+      .catch(() => {})
+  )
   fillAgents()
-  request('ai.settings', {}, 20000)
-    .then((r) => (({ agents, agent } = agentChoice(r, r.reviewAgent)), fillAgents()))
-    .catch(() => {})
+  note.load()
   const instructions = h('textarea', { rows: 2, placeholder: t('Optional, e.g. "Write in Thai", "Focus on security", "We use React Query"') })
   instructions.value = prefs.instructions || ''
   const result = h('textarea', { class: 'ai-result', rows: 12, placeholder: t('The review appears here. Edit it before posting.') })
@@ -10055,7 +10089,7 @@ async function aiReviewModal(it) {
     'div',
     { class: 'dialog ai-dialog ai-review-dialog', role: 'dialog' },
     h('div', { class: 'ai-title' }, h('div', null, h('h3', null, t('AI review')), h('p', null, `${it.repo} ${it.provider === 'gitlab' ? '!' : '#'}${it.number} · ${it.title}`))),
-    h('div', { class: 'ai-row' }, h('div', { class: 'field grow' }, h('label', null, t('Agent')), agentSel)),
+    h('div', { class: 'ai-row' }, h('div', { class: 'field grow' }, h('label', null, t('Agent')), agentSel, note.el)),
     h('div', { class: 'field' }, h('label', null, t('Instructions')), instructions),
     h('div', { class: 'field' }, h('div', { class: 'ai-msg-head' }, h('label', { class: 'row' }, t('Review'), verdictEl), genBtn), aiWrap(result)),
     status,

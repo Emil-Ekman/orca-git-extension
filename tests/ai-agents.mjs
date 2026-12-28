@@ -224,10 +224,13 @@ try {
     const keep = fs.readFileSync(file)
     fs.rmSync(file)
     const r = await said(handlers['ai.explain']({ repo, hash, agent }))
-    ok(r.error === `${NAMES[agent]} CLI (${agent}) was not found on PATH`, `${agent} not installed: says so`, JSON.stringify(r))
+    ok(r.error?.startsWith(`${NAMES[agent]} CLI (${agent}) was not found on PATH. Install it, or restart Orca`), `${agent} not installed: says so`, JSON.stringify(r))
     const s = await handlers['ai.settings']({})
     ok(s.agents.find((x) => x.id === agent)?.available === false && s.agents.filter((x) => x.id !== agent && x.id !== 'claude').every((x) => x.available), `${agent} not installed: the picker marks only it`, JSON.stringify(s.agents))
     fs.writeFileSync(file, keep, { mode: 0o755 })
+    // installed now: Refresh in the dialog looks again at once
+    const again = await handlers['ai.settings']({ fresh: true })
+    ok(again.agents.find((x) => x.id === agent)?.available === true, `${agent} installed afterwards: Refresh finds it`, JSON.stringify(again.agents))
   }
   {
     const s = await handlers['ai.settings']({})
@@ -250,7 +253,10 @@ try {
     settings.aiAgent = agent
     terminals.length = 0
     const r = await said(handlers['ai.resolve']({ repo }))
-    ok(!r.error && terminals.length === 1 && terminals[0].command === EXPECT_TERMINAL[agent] && r.agent === NAMES[agent], `${agent} conflict terminal: ${EXPECT_TERMINAL[agent].slice(0, 30)}…`, r.error || terminals[0]?.command)
+    // started by the full path found, never by a name a shell would also look up in the repository
+    const full = path.join(pathDir, win ? `${agent}.cmd` : agent)
+    const want = EXPECT_TERMINAL[agent].replace(agent, /^[\w\-.:/\\]+$/.test(full) ? full : `'${full}'`)
+    ok(!r.error && terminals.length === 1 && terminals[0].command === want && r.agent === NAMES[agent], `${agent} conflict terminal: ${EXPECT_TERMINAL[agent].slice(0, 30)}…`, r.error || terminals[0]?.command)
   }
 } finally {
   delete process.env.GIT_CONTROL_AI_BIN_DIR
