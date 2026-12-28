@@ -1,10 +1,9 @@
 // Git Control worker: runs git for the panel. No dependencies, plain Node.
-import { spawn } from 'node:child_process'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { baseEnv, collect as collectProc, commandLine, currentHost, fsx, hostKey, hpath, inRepo, isLocator, locator, onHost, parseLocator, remote, findRepos, branchesOf, HostError, setDestinationResolver, sshDestination, sshConfigAlias, sshConfigAliases, sshResolve, toLocator } from './hosts.mjs'
+import { baseEnv, collect as collectProc, findProgram, forgetPrograms, pathDirs, pathOf, programPath, spawnProgram, terminalCommand, commandLine, currentHost, fsx, hostKey, hpath, inRepo, isLocator, locator, onHost, parseLocator, remote, findRepos, branchesOf, HostError, setDestinationResolver, sshDestination, sshConfigAlias, sshConfigAliases, sshResolve, toLocator } from './hosts.mjs'
 
 // Orca starts workers with a minimal environment: git and the Orca CLI get it with the missing folders filled in
 const BASE_ENV = baseEnv()
@@ -646,7 +645,12 @@ function forgetFocusCaches() {
 async function terminalWorktreesUncached() {
   const runtimesP = runtimeHosts() // not waited for here: the two CLI calls run side by side
   return new Promise((resolve) => {
-    const child = /\.mjs$/.test(ORCA_BIN) ? spawn(process.execPath, [ORCA_BIN, 'terminal', 'list', '--json'], { windowsHide: true, env: BASE_ENV }) : spawn(ORCA_BIN, ['terminal', 'list', '--json'], { windowsHide: true, env: BASE_ENV })
+    let child
+    try {
+      child = spawnProgram(ORCA_BIN, ['terminal', 'list', '--json'], { windowsHide: true, env: BASE_ENV })
+    } catch {
+      return resolve({})
+    }
     const out = []
     const timer = setTimeout(() => child.kill(), 5000)
     child.stdout.on('data', (d) => out.push(d))
@@ -1393,28 +1397,39 @@ async function stashTarget(repo, a) {
 
 // ---------- helpers for external CLIs ----------
 
-/** Run any program; resolves { code, stdout, stderr }. `shell` is needed for .cmd shims on Windows. */
+/** Run any program, by its full path (spawnProgram); resolves { code, stdout, stderr }; code -1 when it cannot start. */
 // Tests start a stand-in for gh and glab instead (the name shown to people stays gh or glab)
 const TOOL_BINS = { gh: process.env.GIT_CONTROL_GH_BIN || 'gh', glab: process.env.GIT_CONTROL_GLAB_BIN || 'glab' }
 /**
  * `glab api --hostname` refuses a host with a port (gitlab.example.com:8081: "invalid hostname"), while
  * glab takes the same host from GITLAB_HOST. So a host with a port goes to `glab api` that way instead.
  */
+/** BASE_ENV with `env` over it; a PATH given replaces Windows' Path whatever its case. */
+function withEnv(env) {
+  if (!env) return BASE_ENV
+  const out = { ...BASE_ENV }
+  if ('PATH' in env) for (const k of Object.keys(out)) if (k.toUpperCase() === 'PATH') delete out[k]
+  return Object.assign(out, env)
+}
 function glabHostArgs(name, args, env) {
   if (name !== 'glab' || args[0] !== 'api') return { args, env }
   const i = args.indexOf('--hostname')
   if (i < 0 || !String(args[i + 1] || '').includes(':')) return { args, env }
   return { args: [...args.slice(0, i), ...args.slice(i + 2)], env: { ...env, GITLAB_HOST: args[i + 1] } }
 }
-function runProc(name, args, { cwd, input, timeout = 60_000, shell = false, env, raw = false, maxBytes = 0, localCwd = false } = {}) {
+function runProc(name, args, { cwd, input, timeout = 60_000, env, raw = false, maxBytes = 0, localCwd = false } = {}) {
   const bin = TOOL_BINS[name] || name
   ;({ args, env } = glabHostArgs(name, args, env))
   // Tools (gh, glab, the AI agents) run on this machine: a repository on a remote host has no folder
   // here, so they start in the temp folder and get what they need from git through their input.
   if (cwd && currentHost() && !localCwd) cwd = os.tmpdir() // localCwd: a folder made on this machine
   return new Promise((resolve) => {
-    // a stand-in written in Node (tests, on any OS) runs with Node
-    const child = /\.mjs$/.test(bin) ? spawn(process.execPath, [bin, ...args], { cwd, windowsHide: true, env: env ? { ...BASE_ENV, ...env } : BASE_ENV }) : spawn(bin, args, { cwd, shell, windowsHide: true, env: env ? { ...BASE_ENV, ...env } : BASE_ENV })
+    let child
+    try {
+      child = spawnProgram(bin, args, { cwd, windowsHide: true, env: withEnv(env) })
+    } catch (e) {
+      return resolve({ code: -1, stdout: raw ? Buffer.alloc(0) : '', stderr: e.message })
+    }
     const out = []
     const err = []
     let outLen = 0
@@ -1746,8 +1761,8 @@ function opencodeRefusedStandalone(stderr) {
 }
 const COPILOT_NO_TOOLS = ['--available-tools=', '--deny-tool=shell', '--deny-tool=write', '--deny-tool=url', '--deny-tool=memory', '--disable-builtin-mcps', '--no-custom-instructions', '--no-ask-user']
 const AI = {
-  claude: { bin: 'claude', args: ['-p', '--output-format', 'text'], shell: false, name: 'Claude Code', session: (p) => `claude "${p}"` },
-  codex: { bin: 'codex', args: ['exec', '--skip-git-repo-check', '-'], shell: process.platform === 'win32', name: 'Codex', session: (p) => `codex "${p}"` },
+  claude: { bin: 'claude', args: ['-p', '--output-format', 'text'], name: 'Claude Code', session: (p) => `claude "${p}"` },
+  codex: { bin: 'codex', args: ['exec', '--skip-git-repo-check', '-'], name: 'Codex', session: (p) => `codex "${p}"` },
   // `opencode run` reads the message from stdin; `opencode <folder>` opens that folder, so a session's prompt is --prompt.
   // --standalone: a server of this very run must read the inline config — an opencode service already
   // running keeps the agents it started with, and the custom one comes back not found
@@ -1756,7 +1771,6 @@ const AI = {
     args: ['run', '--standalone', '--agent', 'git-control-answer'],
     env: { OPENCODE_CONFIG_CONTENT: OPENCODE_ANSWER, NO_COLOR: '1' },
     ownFolder: true,
-    shell: process.platform === 'win32',
     name: 'OpenCode',
     session: (p) => `opencode --prompt "${p}"`,
     flagRefused: Object.assign((r) => r.code > 0 && !r.stdout.trim() && opencodeRefusedStandalone(r.stderr), { flag: '--standalone' })
@@ -1768,10 +1782,89 @@ const AI = {
     args: ['-s', '--no-color', ...COPILOT_NO_TOOLS],
     env: { COPILOT_ALLOW_PROCESS_SPAWN: '0', NO_COLOR: '1' },
     ownFolder: true,
-    shell: process.platform === 'win32',
     name: 'Copilot',
     session: (p) => `copilot -i "${p}"`
   }
+}
+
+/**
+ * Where an agent CLI is, when the PATH Orca gave the worker does not have it (Orca started before the
+ * install, or from the Dock, which gets launchd's short PATH). From each tool's install documentation:
+ *   Claude Code  ~/.local/bin (native installer, code.claude.com/docs/en/setup); npm -g
+ *   Codex        %LOCALAPPDATA%\Programs\OpenAI\Codex\bin (chatgpt.com/codex/install.ps1), ~/.local/bin
+ *                (install.sh), npm -g, Homebrew (github.com/openai/codex README)
+ *   OpenCode     ~/.opencode/bin (opencode.ai/install), npm -g, Homebrew, Scoop, Chocolatey
+ *   Copilot      ~/.local/bin and /usr/local/bin (gh.io/copilot-install), WinGet, npm -g, Homebrew
+ *                (github.com/github/copilot-cli README)
+ * npm -g: %APPDATA%\npm on Windows (npm's default prefix), /usr/local/bin or ~/.npm-global/bin elsewhere.
+ * The Codex desktop app's own codex.exe is not used: it lies in the app's versioned, protected
+ * WindowsApps folder and the app declares no command for other programs.
+ */
+function agentDirs(platform = process.platform, env = process.env, home = os.homedir()) {
+  if (platform === 'win32') {
+    const local = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
+    const roaming = env.APPDATA || path.join(home, 'AppData', 'Roaming')
+    return [
+      path.join(roaming, 'npm'),
+      path.join(home, '.local', 'bin'),
+      path.join(local, 'Programs', 'OpenAI', 'Codex', 'bin'),
+      path.join(home, '.opencode', 'bin'),
+      path.join(local, 'Microsoft', 'WinGet', 'Links'),
+      path.join(home, 'scoop', 'shims'),
+      path.join(env.ProgramData || 'C:\\ProgramData', 'chocolatey', 'bin')
+    ]
+  }
+  return [
+    path.join(home, '.local', 'bin'),
+    path.join(home, '.opencode', 'bin'),
+    path.join(home, '.npm-global', 'bin'),
+    path.join(home, 'bin'),
+    ...(platform === 'darwin' ? ['/opt/homebrew/bin'] : ['/home/linuxbrew/.linuxbrew/bin']),
+    '/usr/local/bin',
+    '/usr/bin'
+  ]
+}
+/** Windows: the PATH of the current user and of the machine as the registry has them now, with %VARS% filled in. */
+let registryRead = null // { day, p }: read once a day, for every agent at once
+function registryPath() {
+  const day = new Date().toDateString()
+  if (registryRead?.day !== day) registryRead = { day, p: readRegistryPath() }
+  return registryRead.p
+}
+async function readRegistryPath() {
+  // tests only: the registry's PATH as given, so a test never finds what this machine has installed
+  if (process.env.GIT_CONTROL_REGISTRY_PATH != null) return pathDirs(process.env.GIT_CONTROL_REGISTRY_PATH, 'win32')
+  const sys = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe')
+  const read = (key) => runProc(sys, ['query', key, '/v', 'Path'], { timeout: 5000 }).then((r) => /\sPath\s+REG_(?:EXPAND_)?SZ\s+(.*)/i.exec(r.stdout)?.[1]?.trim() || '', () => '')
+  const [user, machine] = await Promise.all([read('HKCU\\Environment'), read('HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment')])
+  const fill = (v) => v.replace(/%([^%]+)%/g, (m, k) => process.env[k] ?? m)
+  return pathDirs(fill(machine + ';' + user), 'win32')
+}
+// An agent's program for the day: { bin, env } or null. Refresh in the AI dialog looks again (forgetAgents).
+const agentFound = new Map()
+const forgetAgents = () => (agentFound.clear(), (registryRead = null), forgetPrograms())
+function agentProgram(a) {
+  // tests only: GIT_CONTROL_AI_BIN_DIR holds stand-ins named <bin>.mjs, which run with Node
+  const stand = process.env.GIT_CONTROL_AI_BIN_DIR
+  if (stand) return Promise.resolve({ bin: path.join(stand, a.bin + '.mjs'), env: a.env })
+  const day = new Date().toDateString()
+  const hit = agentFound.get(a.bin)
+  // not found is asked again after a minute; Refresh asks at once
+  if (hit && hit.day === day && (hit.found !== false || Date.now() - hit.at < 60_000)) return hit.p.then((v) => (v && !existsSync(v.bin) ? (agentFound.delete(a.bin), agentProgram(a)) : v))
+  const p = (async () => {
+    const onPath = programPath(a.bin, BASE_ENV)
+    if (onPath) return { bin: onPath, env: a.env }
+    const reg = process.platform === 'win32' ? await registryPath() : []
+    const bin = findProgram(a.bin, { dirs: [...reg, ...agentDirs()] })
+    if (!bin) return null
+    // what the CLI starts in turn (node for an npm one) may be missing from our PATH too
+    const PATH = [...new Set([path.dirname(bin), ...reg, ...pathDirs(pathOf(BASE_ENV))])].join(path.delimiter)
+    return { bin, env: { ...a.env, PATH } }
+  })()
+  const entry = { day, p, at: Date.now() }
+  agentFound.set(a.bin, entry)
+  p.then((v) => (entry.found = !!v))
+  return p
 }
 
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g // colour codes
@@ -1780,9 +1873,9 @@ async function askAI(a, prompt, opts) {
   // the agents run on this machine, also for a repository on a remote host: the folder is local
   const dir = a.ownFolder ? mkdtempSync(path.join(os.tmpdir(), 'orca-git-ai-')) : null
   try {
-    // tests only: GIT_CONTROL_AI_BIN_DIR holds stand-ins named <bin>.mjs, which run with Node
-    const stand = process.env.GIT_CONTROL_AI_BIN_DIR
-    const run = (args) => runProc(stand ? path.join(stand, a.bin + '.mjs') : a.bin, args, { ...opts, ...(dir ? { cwd: dir, localCwd: true } : {}), env: a.env, input: prompt, shell: a.shell })
+    const prog = await agentProgram(a)
+    if (!prog) return { code: -1, stdout: '', stderr: `${a.bin} not found` }
+    const run = (args) => runProc(prog.bin, args, { ...opts, ...(dir ? { cwd: dir, localCwd: true } : {}), env: prog.env, input: prompt })
     let r = await run(a.args)
     // OpenCode 1.x has no --standalone and refuses it (it prints the usage of `opencode run`): only then
     // once more without it. 1.x has no background service, so its own server reads the inline agent.
@@ -1797,7 +1890,7 @@ async function askAI(a, prompt, opts) {
 function aiFailure(a, r) {
   const lines = r.stderr.replace(ANSI, '').split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.trim())
   // cmd.exe without such a command: "'copilot' is not recognized as …" (in the system's language)
-  if (r.code === -1 || (a.shell && process.platform === 'win32' && lines[0]?.startsWith(`'${a.bin}' `))) return new GitError(`${a.name} CLI (${a.bin}) was not found on PATH`)
+  if (r.code === -1) return new GitError(`${a.name} CLI (${a.bin}) was not found on PATH. Install it, or restart Orca if you installed it after Orca started.`)
   if (a.bin === 'opencode' && lines.some((l) => /Agent not found/i.test(l)))
     return new GitError('OpenCode did not load the answer-only agent of Git Control. Update OpenCode (opencode upgrade) and try again; if it still fails, stop the OpenCode background service and try again.')
   const at = lines.findIndex((l) => /^\s*Error:/.test(l))
@@ -1849,7 +1942,9 @@ async function aiResolve(orca, repo, agent) {
     `Do not commit and do not run git ${op} --continue or --abort; I will review and continue myself.`
   // The command goes through the terminal's shell: keep only plain characters (no quotes, %, $, \).
   const safe = prompt.replace(/[^\w .,:;()'\/-]/g, ' ')
-  const command = a.session(safe)
+  // a terminal here starts the agent by the path Git Control found (a terminal on a server: by name, there)
+  const prog = ws.host ? null : await agentProgram(a)
+  const command = prog && !/\.mjs$/.test(prog.bin) ? await terminalCommand(a.session(safe), prog.bin) : a.session(safe)
   const { terminalId } = await orca.host.call('terminal.create', {
     workspaceId: ws.identityId || ws.id, // the same id may exist on another server
     title: `AI ${op} (${a.name})`,
@@ -2968,7 +3063,7 @@ function bitbucketLoginCommand(host, { replace = false } = {}) {
     // by its full path in an environment variable, not as cmd's current folder: cmd cannot start in a UNC folder
     // (a TEMP on \\server\share), and the quotes keep a path with spaces whole
     const git = (args) => `cmd /d /s /c "${args.replace('REQUEST', '""%GITX_BB_REQUEST%""')}"`
-    const lines = [`$env:GITX_BB_REQUEST = Join-Path $PSScriptRoot '${inputFile}'`]
+    const lines = ['$env:NoDefaultCurrentDirectoryInExePath = 1', `$env:GITX_BB_REQUEST = Join-Path $PSScriptRoot '${inputFile}'`]
     if (replace)
       lines.push(
         `if ((git config --get-all credential.helper) -match 'manager') { git config --global credential.https://${host}.provider generic }`,
@@ -3009,13 +3104,14 @@ function setupCommand(step, host) {
   return typeof command === 'function' ? command() : command
 }
 async function runSetup(orca, repo, step, host, title) {
-  const command = setupCommand(step, host)
+  const command = await terminalCommand(setupCommand(step, host))
   const { rows, scanFailed } = await listWorkspaces(orca)
   // gh and glab run on this machine. Use the same scan for a remote repo's local terminal.
   let ws = repo && rows.find((w) => isWorkspaceOf(w, repo))
   if (!repo || ws?.host) ws = rows.find((w) => !w.host)
   if (!ws && scanFailed) throw new GitError(WORKSPACES_UNAVAILABLE)
   toolMemo.clear() // signed in or installed afterwards: look again
+  forgetPrograms()
   credCache.clear()
   await factsReady
   authStyle.clear()
@@ -6329,12 +6425,13 @@ Click to open Git Control`
   })
   orca.panels.handle('ai.settings', async (input) => {
     const agent = input?.agent
+    if (input?.fresh) forgetAgents()
     if (agent && AI[agent]) await orca.host.call('settings.set', { key: input.review ? 'aiReviewAgent' : 'aiAgent', value: agent }).catch(() => {})
     const available = {}
     await Promise.all(
       Object.entries(AI).map(async ([k, v]) => {
-        const r = await runProc(v.bin, ['--version'], { timeout: 8000, shell: v.shell })
-        available[k] = r.code === 0
+        const prog = await agentProgram(v)
+        available[k] = !!prog && (await runProc(prog.bin, ['--version'], { timeout: 8000, env: prog.env })).code === 0
       })
     )
     const settings = await orca.host.call('settings.get', {}).then((r) => r.settings).catch(() => ({}))
