@@ -15,10 +15,56 @@ const LOCAL_TIMEOUT = 30_000
  * Any address in a text with its login hidden: scheme://user:password@host becomes scheme://•••@host. A password
  * may hold a "/" (written unescaped): after "user:", everything up to the "@" is the password, unless it is a port
  * followed by a path (https://host:8080/a@b is a host, a port and a path).
- * Every part has a bounded length, so a long odd text (a diff) takes linear time, not quadratic.
+ * A login may be long (a token of a few thousand characters); the scan below still takes linear time.
  */
-export const LOGIN_IN_URL = /\b([a-z][a-z0-9+.-]{0,31}:\/\/)(?:[^\s/@:]{0,256}:(?!\d{0,5}(?:[/?#\s]|$))[^\s@]{0,256}|[^\s/@]{1,256})@/gi
-export const maskLogin = (text) => String(text).replace(LOGIN_IN_URL, '$1•••@')
+export const maskLogin = (text) => replaceLogins(text, () => '•••')
+export const LOGIN_MAX = 4096
+/**
+ * Each login inside an address, as [start, after "scheme://", after "@"]: what the expression
+ * \b(scheme://)(?:user:(?!port followed by a path)password|login)@ finds, each part up to LOGIN_MAX
+ * characters, found by hand: a run of characters is read once and its end reused by the next address in
+ * it, so a long odd text (a diff) takes linear time.
+ */
+export function loginSpans(text) {
+  const spans = []
+  const ends = {} // class -> [start, end] of the last run read
+  const run = (cls, re, i) => {
+    const c = ends[cls]
+    if (c && i >= c[0] && i <= c[1]) return c[1]
+    let j = i
+    while (j < text.length && re.test(text[j])) j++
+    ends[cls] = [i, j]
+    return j
+  }
+  const user = /[^\s/@:]/, pass = /[^\s@]/, login = /[^\s/@]/, digit = /\d/
+  const scheme = /\b[a-z][a-z0-9+.-]{0,31}:\/\//gi
+  for (let m; (m = scheme.exec(text)); ) {
+    const q = m.index + m[0].length
+    let end = -1
+    const u = run('u', user, q)
+    if (u - q <= LOGIN_MAX && text[u] === ':') {
+      const d = run('d', digit, u + 1)
+      const port = d - u - 1 <= 5 && (d === text.length || /[/?#\s]/.test(text[d]))
+      const p = run('p', pass, u + 1)
+      if (!port && p - u - 1 <= LOGIN_MAX && text[p] === '@') end = p + 1
+    }
+    if (end < 0) {
+      const l = run('l', login, q)
+      if (l > q && l - q <= LOGIN_MAX && text[l] === '@') end = l + 1
+    }
+    if (end < 0) scheme.lastIndex = m.index + 1
+    else spans.push([m.index, q, end]), (scheme.lastIndex = end)
+  }
+  return spans
+}
+/** The text with each login of an address replaced by what `as(login, scheme)` gives. */
+function replaceLogins(text, as) {
+  text = String(text)
+  let out = ''
+  let at = 0
+  for (const [s, q, e] of loginSpans(text)) out += text.slice(at, q) + as(text.slice(q, e - 1), text.slice(s, q)) + '@', (at = e)
+  return out + text.slice(at)
+}
 /**
  * For a text whose answer is written back (Resolve with AI): each login replaced by its own placeholder (the
  * same login the same one, with a random part), and `restore` that puts them back in the answer. `restore`
@@ -27,10 +73,9 @@ export const maskLogin = (text) => String(text).replace(LOGIN_IN_URL, '$1••�
 export function hideLogins(text) {
   const tag = randomBytes(4).toString('hex')
   const ids = new Map()
-  const hidden = String(text).replace(LOGIN_IN_URL, (m, scheme) => {
-    const login = m.slice(scheme.length, -1)
+  const hidden = replaceLogins(text, (login) => {
     if (!ids.has(login)) ids.set(login, `LOGIN_${ids.size + 1}_${tag}`)
-    return `${scheme}${ids.get(login)}@`
+    return ids.get(login)
   })
   const back = new Map([...ids].map(([l, id]) => [id, l]))
   // the lines outside the conflicts are kept by any resolution: their placeholders must all come back

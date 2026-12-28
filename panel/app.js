@@ -516,8 +516,55 @@ window.addEventListener(
 /* =========================================================================
    feedback: toasts, dialogs, menus
    ========================================================================= */
-/** Any address in a text with its login hidden, as the worker does (maskLogin in worker/main.mjs). */
-const maskLogin = (text) => String(text).replace(/\b([a-z][a-z0-9+.-]{0,31}:\/\/)(?:[^\s/@:]{0,256}:(?!\d{0,5}(?:[/?#\s]|$))[^\s@]{0,256}|[^\s/@]{1,256})@/gi, '$1•••@')
+/** Any address in a text with its login hidden, as the worker does (maskLogin in worker/main.mjs; this is its copy). */
+const maskLogin = (text) => replaceLogins(text, () => '•••')
+const LOGIN_MAX = 4096
+/**
+ * Each login inside an address, as [start, after "scheme://", after "@"]: what the expression
+ * \b(scheme://)(?:user:(?!port followed by a path)password|login)@ finds, each part up to LOGIN_MAX
+ * characters, found by hand: a run of characters is read once and its end reused by the next address in
+ * it, so a long odd text (a diff) takes linear time.
+ */
+function loginSpans(text) {
+  const spans = []
+  const ends = {} // class -> [start, end] of the last run read
+  const run = (cls, re, i) => {
+    const c = ends[cls]
+    if (c && i >= c[0] && i <= c[1]) return c[1]
+    let j = i
+    while (j < text.length && re.test(text[j])) j++
+    ends[cls] = [i, j]
+    return j
+  }
+  const user = /[^\s/@:]/, pass = /[^\s@]/, login = /[^\s/@]/, digit = /\d/
+  const scheme = /\b[a-z][a-z0-9+.-]{0,31}:\/\//gi
+  for (let m; (m = scheme.exec(text)); ) {
+    const q = m.index + m[0].length
+    let end = -1
+    const u = run('u', user, q)
+    if (u - q <= LOGIN_MAX && text[u] === ':') {
+      const d = run('d', digit, u + 1)
+      const port = d - u - 1 <= 5 && (d === text.length || /[/?#\s]/.test(text[d]))
+      const p = run('p', pass, u + 1)
+      if (!port && p - u - 1 <= LOGIN_MAX && text[p] === '@') end = p + 1
+    }
+    if (end < 0) {
+      const l = run('l', login, q)
+      if (l > q && l - q <= LOGIN_MAX && text[l] === '@') end = l + 1
+    }
+    if (end < 0) scheme.lastIndex = m.index + 1
+    else spans.push([m.index, q, end]), (scheme.lastIndex = end)
+  }
+  return spans
+}
+/** The text with each login of an address replaced by what `as(login, scheme)` gives. */
+function replaceLogins(text, as) {
+  text = String(text)
+  let out = ''
+  let at = 0
+  for (const [s, q, e] of loginSpans(text)) out += text.slice(at, q) + as(text.slice(q, e - 1), text.slice(s, q)) + '@', (at = e)
+  return out + text.slice(at)
+}
 function toast(msg, kind = 'ok', ms, action) {
   if (typeof msg === 'string') msg = maskLogin(msg)
   const el = h('div', { class: `toast ${kind}` }, icon(kind === 'error' ? 'alert' : 'check'), h('div', { class: 'grow' }, msg), action && h('button', { class: 'toast-act', onClick: (e) => (e.stopPropagation(), el.remove(), action.run()) }, action.label))
