@@ -2499,7 +2499,11 @@ async function forgeFetch(where, method, apiPath, { body, accept, cwd } = {}) {
   // Bitbucket or Azure DevOps said "too many requests": every call waits until it lifts instead of making it worse
   const hold = bbHold.get(where.host)
   if (hold && hold > Date.now()) throw Object.assign(new GitError(`${where.host} rate limit reached (HTTP 429); it lifts at ${new Date(hold).toLocaleTimeString()}`), { status: 429, resetAt: hold })
-  if (where.kind === 'azure') return azureFetch(where, method, apiPath, accept)
+  if (where.kind === 'azure') {
+    // changes go through azSend only: a call written for another service must not reach this one
+    if (method !== 'GET') throw new GitError('Git Control cannot do this on Azure DevOps yet: use the web page')
+    return azureFetch(where, method, apiPath, { accept })
+  }
   const blocked = await httpBlock(where)
   if (blocked) throw httpError(blocked)
   const cred = await gitCredential(where, cwd)
@@ -2545,7 +2549,7 @@ function forgeError(where, res, text) {
     if (where.kind === 'bitbucket' || where.kind === 'azure') bbHold.set(where.host, (reset ||= Date.now() + 60_000))
     return Object.assign(new GitError(`${where.host} rate limit reached (HTTP ${res.status})${reset ? `; it lifts at ${new Date(reset).toLocaleTimeString()}` : ''}`), { status: res.status, resetAt: reset || null })
   }
-  if (where.kind === 'azure' && res.status === 403) return Object.assign(new GitError(`${where.host}: ${json?.message || 'your account may not read this (HTTP 403)'}`), { status: 403 })
+  if (where.kind === 'azure' && res.status === 403) return Object.assign(new GitError(`${where.host}: ${json?.message || 'your account may not do this (HTTP 403)'}`), { status: 403 })
   if (res.status === 401 || res.status === 403) {
     if (res.status === 401) credCache.delete(hostKey(`${where.protocol}://${where.host}`))
     const detail = json?.message || json?.error_description || json?.error?.message || (typeof json?.error === 'string' ? json.error : '') || ''
@@ -3828,9 +3832,8 @@ async function gitlabInbox(h, where, via, { page = 1, mergedOnly = false, merged
   return Object.assign(withMore(more || othersMore, list), { mergedTotal })
 }
 
-// ---------- Azure DevOps Services (pull requests through dev.azure.com with the Azure CLI's sign-in; read only) ----------
+// ---------- Azure DevOps Services (pull requests through dev.azure.com with the Azure CLI's sign-in) ----------
 
-const AZURE_READ_ONLY = 'Git Control only reads pull requests on Azure DevOps so far: use the web page for this'
 const AZ_PATH = /^[^/]+\/[^/]+\/[^/]+$/ // organization/project/repository, as written in names (a project may hold spaces)
 /**
  * Any address form of an Azure DevOps Services repository as { path, web }, or null: https and ssh, the older
@@ -3888,16 +3891,15 @@ function azToken() {
   return entry.p
 }
 
-/** One read from Azure DevOps. A refused token answers with a redirect to a sign-in page (or that page with 203), not 401. */
-async function azureFetch(where, method, apiPath, accept) {
-  if (method !== 'GET') throw new GitError(AZURE_READ_ONLY)
+/** One request to Azure DevOps. A refused token answers with a redirect to a sign-in page (or that page with 203), not 401. */
+async function azureFetch(where, method, apiPath, { accept, body } = {}) {
   const token = await azToken()
   if (!token) throw new GitError(`Sign in to ${where.host} first: az login`)
   const sep = apiPath.includes('?') ? '&' : '?'
   const url = apiBase(where) + apiPath + (/[?&]api-version=/.test(apiPath) ? '' : `${sep}api-version=7.1`)
   let res
   try {
-    res = await fetch(url, { headers: { Accept: accept || 'application/json', 'User-Agent': 'git-control', Authorization: `Bearer ${token}` }, redirect: 'manual', signal: AbortSignal.timeout(60_000) })
+    res = await fetch(url, { method, headers: { Accept: accept || 'application/json', 'User-Agent': 'git-control', Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, redirect: 'manual', signal: AbortSignal.timeout(60_000) })
   } catch (e) {
     throw new GitError(`${where.host} could not be reached: ${e.cause?.message || e.message}`)
   }
@@ -3910,6 +3912,13 @@ async function azureFetch(where, method, apiPath, accept) {
 }
 
 const azGet = (w, apiPath) => forgeApi(w, 'GET', apiPath)
+/** One change on Azure DevOps: a vote, a comment, completing a pull request. */
+async function azSend(w, method, apiPath, body) {
+  const res = await azureFetch(w, method, apiPath, { body })
+  const text = await res.text()
+  if (!res.ok) throw forgeError(w, res, text)
+  return text ? JSON.parse(text) : null
+}
 const azRepoApi = (p) => {
   const [org, project, repo] = p.split('/').map(encodeURIComponent)
   return `/${org}/${project}/_apis/git/repositories/${repo}`
@@ -3964,6 +3973,7 @@ const azureItem = (h, via, org, me) => (p) => {
     number: p.pullRequestId,
     title: p.title || '',
     repo,
+    azRepo: { project: p.repository?.project?.id, id: p.repository?.id },
     author: azWho(p.createdBy),
     source: azBranch(p.sourceRefName),
     target: azBranch(p.targetRefName),
@@ -4035,7 +4045,56 @@ async function azureChanges(w) {
     files.push(...got)
     more = got.length > 0 && !!r.nextSkip
   }
-  return { head: last.sourceRefCommit?.commitId || '', base: last.commonRefCommit?.commitId || '', files: files.filter((c) => c.item?.gitObjectType !== 'tree' && !c.item?.isFolder), more }
+  return { iteration: last.id, head: last.sourceRefCommit?.commitId || '', base: last.commonRefCommit?.commitId || '', files: files.filter((c) => c.item?.gitObjectType !== 'tree' && !c.item?.isFolder), more }
+}
+
+const AZ_BUILD = '0609b952-1397-4640-95ec-e00a01b2c241' // policy types have the same id in every organization
+const AZ_STRATEGY = 'fa4e907d-c16b-4a4c-9dfa-4916e5d171ab'
+const AZ_STRATEGIES = { allowNoFastForward: 'noFastForward', allowSquash: 'squash', allowRebaseMerge: 'rebaseMerge', allowRebase: 'rebase' }
+/**
+ * What the target branch's policies say about a pull request: its builds as one CI state, the required ones not
+ * met yet, by name, and the merge strategies allowed (null: any). The strategy policy counts as rejected until a
+ * strategy is sent, so it is no blocker.
+ */
+async function azurePolicies(w, project) {
+  const list = (await azValues(w, `/${encodeURIComponent(w.path.split('/')[0])}/${encodeURIComponent(project)}/_apis/policy/evaluations?artifactId=${encodeURIComponent(`vstfs:///CodeReview/CodeReviewId/${project}/${w.number}`)}&api-version=7.1-preview.1`)).filter((e) => e.configuration?.isEnabled !== false)
+  const builds = []
+  const blockers = []
+  let strategies = null
+  for (const e of list) {
+    const { type = {}, settings = {}, isBlocking } = e.configuration || {}
+    if (type.id === AZ_STRATEGY) {
+      if (!isBlocking) continue
+      const allowed = settings.useSquashMerge ? ['squash'] : Object.keys(AZ_STRATEGIES).filter((k) => settings[k]).map((k) => AZ_STRATEGIES[k])
+      strategies = strategies ? strategies.filter((x) => allowed.includes(x)) : allowed
+      continue
+    }
+    // queued without a build: one that somebody has to start by hand
+    if (type.id === AZ_BUILD && (e.status !== 'queued' || e.context?.buildId)) builds.push({ approved: 'success', rejected: 'failed', broken: 'failed', running: 'running', queued: 'running' }[e.status])
+    if (isBlocking && !['approved', 'notApplicable'].includes(e.status)) blockers.push(settings.displayName || settings.statusName || e.context?.buildDefinitionName || type.displayName || 'a policy')
+  }
+  return { ci: rollup(builds), blockers: [...new Set(blockers)], strategies }
+}
+const AZ_MERGE_PROBLEM = { conflicts: 'It has conflicts with the target branch', failure: 'Azure DevOps could not try the merge', rejectedByPolicy: 'A policy refuses the merge' }
+
+/** Whether a pull request can be completed now, can be set to complete by itself (auto-complete), or why not. */
+function azureMergeState(pr, policies) {
+  const open = pr.status === 'active'
+  const problem = AZ_MERGE_PROBLEM[pr.mergeStatus]
+  const checking = pr.mergeStatus !== 'succeeded' && !problem
+  const blockers = policies?.blockers || []
+  const strategies = policies?.strategies
+  const saved = pr.completionOptions || {}
+  const can = open && !pr.isDraft && !problem
+  return {
+    ready: can && !checking && !!policies && !blockers.length,
+    canAuto: can && blockers.length > 0,
+    autoSet: open && !!pr.autoCompleteSetBy,
+    reason: !open ? 'It is not open' : pr.isDraft ? 'Mark it as ready first: it is a draft' : problem || (blockers.length ? `Waiting for: ${blockers.join(', ')}` : checking ? 'Azure DevOps is still checking it' : !policies ? 'Its policies could not be read: refresh, or use the web page' : null),
+    ci: policies?.ci ?? null,
+    squash: strategies ? strategies.includes('squash') && (saved.mergeStrategy === 'squash' || !strategies.includes('noFastForward')) : saved.mergeStrategy === 'squash' || !!saved.squashMerge,
+    removeSource: !!saved.deleteSourceBranch
+  }
 }
 
 /** One Azure DevOps pull request in full, in the shape of reviewDetail. */
@@ -4049,8 +4108,9 @@ async function azureDetail(w, it) {
     azureUser(w, w.path.split('/')[0]).catch((e) => ((meErr = e), null))
   ])
   if (!pr) throw new GitError('could not read the pull request')
+  const policies = pr.status === 'active' ? await azurePolicies(w, pr.repository.project.id).catch(() => null) : null
   const v = azVotes(pr, me)
-  const open = pr.status === 'active'
+  const merge = azureMergeState(pr, policies)
   return {
     provider: 'azure',
     title: pr.title || '',
@@ -4068,14 +4128,14 @@ async function azureDetail(w, it) {
     reviewers: v.people,
     approvals: { given: v.approved.length, required: null, names: v.approved },
     stats: { files: changes ? changes.files.length : null, add: null, del: null },
-    mergeable: null,
+    mergeable: ['queued', 'notSet', undefined].includes(pr.mergeStatus) ? 'checking' : null,
     me: me ? azMeName(me, pr.createdBy) : it.me || '',
     myApproved: v.myApproved,
-    canApprove: false,
-    approveBlock: null,
+    canApprove: !!me && !pr.isDraft, // the author may vote too; Azure DevOps takes no votes on a draft
+    approveBlock: me ? null : 'unknown',
     approveError: meErr ? meErr.message : null,
-    canUnapprove: false,
-    merge: { ready: false, canAuto: false, autoSet: false, reason: open ? AZURE_READ_ONLY : 'It is not open', ci: null, squash: false, removeSource: false },
+    canUnapprove: true,
+    merge,
     commentsUnavailable: !threads,
     comments: (threads || [])
       .filter((th) => !th.isDeleted)
@@ -4088,6 +4148,77 @@ async function azureDetail(w, it) {
       .sort((a, b) => a.at - b.at),
     commits: commits.map((c) => ({ sha: c.commitId, subject: String(c.comment || '').split('\n')[0], author: c.author?.name || '', at: azTime(c.author?.date) }))
   }
+}
+
+/** Cast my vote: 10 approve, 0 take it back, -5 wait for the author. */
+async function azureVote(w, vote) {
+  const me = await azureUser(w, w.path.split('/')[0])
+  await azSend(w, 'PUT', `${azPr(w)}/reviewers/${encodeURIComponent(me.id)}`, { id: me.id, vote })
+}
+const azThread = (text, extra = {}) => ({ comments: [{ parentCommentId: 0, content: text, commentType: 'text' }], status: 'active', ...extra })
+
+/** Approve, take back, request changes or comment. */
+async function azureAct(w, action, text) {
+  // an open comment can block the merge (a policy): the one that comes with an approval is closed
+  if (text) await azSend(w, 'POST', `${azPr(w)}/threads`, azThread(text, action === 'approve' ? { status: 'closed' } : {}))
+  if (action !== 'comment') await azureVote(w, { approve: 10, unapprove: 0, changes: -5 }[action])
+  return { ok: true }
+}
+
+/** A comment on a line of the newest push, compared with the merge base as the diff shows it. */
+async function azureLineComment(w, { file, line, side, text, headSha }) {
+  const ch = await azureChanges(w)
+  if (!ch) throw new GitError('could not read the pull request')
+  if (headSha && headSha !== ch.head) throw new GitError('New commits arrived since this diff was opened. Reopen the diff to comment on the latest version.')
+  const change = ch.files.find((c) => (c.item?.path || c.originalPath) === `/${file}`)
+  if (!change) throw new GitError(`${file} is not changed in this pull request`)
+  const at = { line, offset: 1 }
+  await azSend(w, 'POST', `${azPr(w)}/threads`, azThread(text, {
+    threadContext: { filePath: `/${file}`, ...(side === 'old' ? { leftFileStart: at, leftFileEnd: at } : { rightFileStart: at, rightFileEnd: at }) },
+    // the same iteration twice: compared with the common commit
+    pullRequestThreadContext: { changeTrackingId: change.changeTrackingId, iterationContext: { firstComparingIteration: ch.iteration, secondComparingIteration: ch.iteration } }
+  }))
+  return { ok: true }
+}
+
+/**
+ * Complete a pull request, or (options.auto) let Azure DevOps complete it when its policies pass. Policies are
+ * never bypassed, whatever the account may do.
+ */
+async function azureMerge(w, it) {
+  const o = it.options || {}
+  const pr = await azGet(w, azPr(w))
+  if (pr?.status === 'completed') return { ok: true, state: 'merged' }
+  if (pr?.status !== 'active') throw new GitError(`It is ${azState(pr?.status)}`)
+  const { strategies } = await azurePolicies(w, pr.repository.project.id)
+  if (o.squash && strategies && !strategies.includes('squash')) throw new GitError(`${azBranch(pr.targetRefName)} does not allow a squash merge (it allows ${strategies.join(', ')})`)
+  if (strategies && !strategies.length) throw new GitError(`The policies of ${azBranch(pr.targetRefName)} allow no merge strategy in common`)
+  const mergeStrategy = o.squash ? 'squash' : !strategies || strategies.includes('noFastForward') ? 'noFastForward' : strategies[0]
+  const { mergeCommitMessage, transitionWorkItems, autoCompleteIgnoreConfigIds, deleteSourceBranch } = pr.completionOptions || {}
+  const completionOptions = { mergeCommitMessage, transitionWorkItems, mergeStrategy, deleteSourceBranch: o.removeSource === undefined ? !!deleteSourceBranch : !!o.removeSource, bypassPolicy: false }
+  if (o.auto) {
+    const me = await azureUser(w, w.path.split('/')[0])
+    await azSend(w, 'PATCH', azPr(w), { autoCompleteSetBy: { id: me.id }, completionOptions: { ...completionOptions, autoCompleteIgnoreConfigIds } })
+    return { ok: true, state: 'auto' }
+  }
+  await azSend(w, 'PATCH', azPr(w), { status: 'completed', lastMergeSourceCommit: { commitId: pr.lastMergeSourceCommit?.commitId }, completionOptions })
+  // the merge itself runs after the answer; when it fails the pull request is open again, with the reason
+  for (let i = 0; i < 45; i++) {
+    const now = await azGet(w, azPr(w)).catch(() => null)
+    if (now?.status === 'completed' && now.mergeStatus === 'succeeded') return { ok: true, state: 'merged' }
+    if (now && AZ_MERGE_PROBLEM[now.mergeStatus]) throw new GitError(now.mergeFailureMessage || AZ_MERGE_PROBLEM[now.mergeStatus])
+    await sleep(+process.env.GITX_QUEUE_POLL || 2000)
+  }
+  throw new GitError('Azure DevOps has not merged it yet: look on its page')
+}
+
+const AZ_GIT_PERMISSIONS = '2e9eb7ed-3c0a-47d4-87c1-0ffdd275fd87'
+const AZ_CONTRIBUTE = 4
+async function azureMergeRights(w, it) {
+  const { project, id } = it.azRepo || {}
+  if (!project || !id) return null
+  const r = await azGet(w, `/${encodeURIComponent(w.path.split('/')[0])}/_apis/permissions/${AZ_GIT_PERMISSIONS}/${AZ_CONTRIBUTE}?tokens=${encodeURIComponent(`repoV2/${project}/${id}`)}`).catch(() => null)
+  return Array.isArray(r?.value) ? { push: r.value[0] === true } : null
 }
 
 const AZ_DIFF_FILES = 300
@@ -4965,7 +5096,7 @@ async function readMergeRights(it, key) {
     const { w, via } = await itemTarget(it)
     let value = null
     if (w.kind === 'azure') {
-      // nothing is merged on Azure DevOps from here yet: nothing to ask
+      value = await azureMergeRights(w, it)
     } else if (w.kind === 'bitbucket') {
       const r = await forgeApi(w, 'GET', `/user/permissions/repositories?q=${encodeURIComponent(`repository.full_name="${w.path}"`)}`).catch(() => null)
       const perm = r?.values?.[0]?.permission
@@ -5277,13 +5408,13 @@ function gitlabNote(n) {
 async function reviewAct(it) {
   listShared.clear() // an approval or a merge changes the list: the next one is read fresh
   const { action } = it
-  if (it.provider === 'azure') throw new GitError(AZURE_READ_ONLY)
   const text = String(it.body || '').trim()
   if (!['approve', 'unapprove', 'merge', 'changes', 'comment'].includes(action)) throw new GitError('unknown review action')
   if ((action === 'changes' || action === 'comment') && !text) throw new GitError('Write a comment first')
   const { w, via } = await itemTarget(it)
   if (action === 'merge') return reviewMerge(w, via, it)
   if (w.kind === 'bitbucket') return bitbucketAct(w, action, text)
+  if (w.kind === 'azure') return azureAct(w, action, text)
   if (action === 'unapprove') {
     if (w.kind === 'github') throw new GitError('GitHub does not let you take back an approval: request changes or comment instead')
     await forgeCall(w, via, 'POST', `/${w.mr}/unapprove`)
@@ -5324,6 +5455,7 @@ async function reviewAct(it) {
 async function reviewMerge(w, via, it) {
   const o = it.options || {}
   if (w.kind === 'bitbucket') return bitbucketMerge(w, it)
+  if (w.kind === 'azure') return azureMerge(w, it)
   if (w.kind === 'github') {
     const pr = await forgeCall(w, via, 'GET', `/repos/${w.path}/pulls/${w.number}`)
     const r = await forgeCall(w, via, 'PUT', `/repos/${w.path}/pulls/${w.number}/merge`, { merge_method: o.squash ? 'squash' : 'merge', sha: pr?.head?.sha })
@@ -5370,10 +5502,9 @@ const mergeJobs = new Map() // url -> job
 const mergeLanes = new Set() // projects with a runner going
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const laneOf = (it) => `${it.provider}|${it.host || ''}|${it.projectId ?? it.repo}` // an old GitLab may not name the project
-const jobView = (j) => ({ url: j.it.url, repo: j.it.repo, number: j.it.number, title: j.it.title, state: j.state, note: j.note, error: j.error || null, position: j.position ?? null, at: j.at })
+const jobView = (j) => ({ url: j.it.url, provider: j.it.provider, repo: j.it.repo, number: j.it.number, title: j.it.title, state: j.state, note: j.note, error: j.error || null, position: j.position ?? null, at: j.at })
 
 function queueMerges(items, { approve = true } = {}) {
-  if (items.some((it) => it.provider === 'azure')) throw new GitError(AZURE_READ_ONLY)
   for (const it of items) {
     const cur = mergeJobs.get(it.url)
     if (cur && !['merged', 'failed'].includes(cur.state)) continue // already queued
@@ -5414,7 +5545,7 @@ async function runLane(lane) {
       }
       const ref = `${job.it.repo} ${job.it.provider === 'gitlab' ? '!' : '#'}${job.it.number}`
       if (ORCA?.host?.has?.('notifications.show'))
-        await ORCA.host.call('notifications.show', job.state === 'merged' ? { title: 'Merged', body: `${ref}: ${job.it.title}` } : job.state === 'auto' ? { title: 'Will merge when the pipeline passes', body: `${ref}: ${job.it.title}` } : { title: 'Could not merge', body: `${ref}: ${job.error}` }).catch(() => {})
+        await ORCA.host.call('notifications.show', job.state === 'merged' ? { title: 'Merged', body: `${ref}: ${job.it.title}` } : job.state === 'auto' ? { title: job.it.provider === 'azure' ? 'Will merge when its policies pass' : 'Will merge when the pipeline passes', body: `${ref}: ${job.it.title}` } : { title: 'Could not merge', body: `${ref}: ${job.error}` }).catch(() => {})
     }
   } finally {
     mergeLanes.delete(lane)
@@ -5449,6 +5580,13 @@ async function runMergeJob(job) {
       set('pipeline', 'Merges when the pipeline passes')
     } else if (['checking', 'unchecked', 'unknown', 'preparing'].includes(st)) {
       set('waiting', 'Waiting for ' + forgeName(d.provider) + ' to check it')
+    } else if (d.provider === 'azure' && m.canAuto) {
+      // the policies are checked again after a vote: a moment for that before leaving it to auto-complete
+      if (job.approve && Date.now() - started < (+process.env.GITX_QUEUE_POLL * 5 || 15_000)) set('waiting', 'Waiting for Azure DevOps to check it')
+      else {
+        if (!m.autoSet) await reviewMerge(w, via, { ...it, options: { squash: job.options?.squash ?? m.squash, removeSource: job.options?.removeSource ?? m.removeSource, auto: true } })
+        return set('auto', 'Merges when its policies pass')
+      }
     } else if ((st === 'need_rebase' || st === 'behind') && !rebased) {
       // the target moved on (often: the one merged just before): bring the branch up to date
       set('rebasing', d.provider === 'github' ? 'Updating the branch' : 'Rebasing onto the target')
@@ -6122,9 +6260,9 @@ async function ciStatus(repo, { ref = 'HEAD' } = {}) {
 }
 /** CI state of one review item (pull/merge request head), remembered for a minute. */
 function reviewCi(it, ttl = 60_000) {
-  if (it.provider === 'azure') return Promise.resolve(null)
   return slow('rci|' + it.url, async () => {
     const { w, via } = await itemTarget(it)
+    if (w.kind === 'azure') return (await azurePolicies(w, it.azRepo?.project || (await azGet(w, azPr(w))).repository.project.id)).ci
     if (w.kind === 'bitbucket') {
       const r = await forgeApi(w, 'GET', `${bbPr(w.path, w.number)}/statuses?pagelen=100`).catch(() => null)
       return r ? rollup((r.values || []).map((s) => s.state)) : null
@@ -6143,13 +6281,13 @@ function reviewCi(it, ttl = 60_000) {
 
 // ---------- line comments on a pull/merge request ----------
 async function reviewLineComment(it, { path: file, line, side, body, headSha }) {
-  if (it.provider === 'azure') throw new GitError(AZURE_READ_ONLY)
   const text = String(body || '').trim()
   if (!text) throw new GitError('Write a comment first')
   if (!Number.isInteger(+line) || +line < 1) throw new GitError('bad line')
   const f = String(file || '')
   if (!f) throw new GitError('file is required')
   const { w, via } = await itemTarget(it)
+  if (w.kind === 'azure') return azureLineComment(w, { file: f, line: +line, side, text, headSha })
   // the line number is only right on the revision the reviewer saw
   // (Bitbucket only needs the head, not the whole diff; it gives short hashes, so compare by prefix)
   const mat = w.kind === 'bitbucket' ? null : await reviewMaterial(it)

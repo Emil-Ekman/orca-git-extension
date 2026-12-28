@@ -1,7 +1,7 @@
 # Git Control for Orca
 
 A Git client inside Orca: the commit graph, commits, branches, stashes, merge requests and pipelines for
-GitHub and GitLab (and pull requests on Bitbucket Cloud, read only on Azure DevOps), in one editor tab and a sidebar panel, for projects on your computer and on your SSH
+GitHub and GitLab (and pull requests on Bitbucket Cloud and Azure DevOps), in one editor tab and a sidebar panel, for projects on your computer and on your SSH
 servers. It runs your installed `git` and signs in with
 the Git login you already have (or `gh` / `glab` when they are set up), so there are no tokens to create.
 
@@ -115,10 +115,13 @@ Connect card says so and **Replace the saved login** swaps it for your user name
 them instead of signing in with the browser). A self-hosted Bitbucket (Server / Data Center) is not supported.
 
 ### Azure DevOps
-Repositories on `dev.azure.com` (and `*.visualstudio.com`) show their pull requests in **MR / PR**, read only so far:
+Repositories on `dev.azure.com` (and `*.visualstudio.com`) show their pull requests in **MR / PR**:
 the open ones of the Azure DevOps repositories open in Orca, plus those you opened or were asked to review anywhere in
-the same organizations, with description, votes, comments, commits and changes. Voting, commenting, merging and
-pipelines are not there yet; **Create PR** opens the web form with both branches filled in.
+the same organizations, with description, votes, comments, commits, changes and the state of the builds their policies
+ask for. **Approve** votes "Approved", **Request changes** votes "Wait for author", **Revoke** takes your vote back.
+**Merge now** completes the pull request with the strategy you pick, among those the target branch allows. While a
+required policy is not met, **Set auto-complete** lets Azure DevOps complete it when it is; policies are never bypassed.
+The Pipelines tab is not there yet, and **Create PR** opens the web form with both branches filled in.
 
 Git Control signs in with the [Azure CLI](https://learn.microsoft.com/cli/azure/): run `az login` once, with the account
 that can open the organization. Requests asked of a group you are in are listed only when their repository is open in

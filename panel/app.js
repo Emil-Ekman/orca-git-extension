@@ -9727,12 +9727,11 @@ async function viewReviews() {
   const items = scoped.filter(fn).sort((a, b) => rank(b) - rank(a))
   const openItems = items.filter(isOpenMr)
   for (const u of [...state.rvSel]) if (!openItems.some((it) => it.url === u)) state.rvSel.delete(u)
-  const pickable = openItems.filter((it) => !readOnlyMr(it))
   const selAll = h('input', { type: 'checkbox', class: 'rv-check', title: t('Select all'), 'aria-label': t('Select all') })
-  selAll.checked = pickable.length > 0 && pickable.every((it) => state.rvSel.has(it.url))
-  selAll.indeterminate = !selAll.checked && pickable.some((it) => state.rvSel.has(it.url))
+  selAll.checked = openItems.length > 0 && openItems.every((it) => state.rvSel.has(it.url))
+  selAll.indeterminate = !selAll.checked && openItems.some((it) => state.rvSel.has(it.url))
   selAll.addEventListener('change', () => {
-    for (const it of pickable) selAll.checked ? state.rvSel.add(it.url) : state.rvSel.delete(it.url)
+    for (const it of openItems) selAll.checked ? state.rvSel.add(it.url) : state.rvSel.delete(it.url)
     root.querySelectorAll('.review-row').forEach((r) => r.classList.toggle('sel', state.rvSel.has(r.dataset.url)))
     root.querySelectorAll('.review-row .rv-check').forEach((c) => (c.checked = state.rvSel.has(c.closest('.review-row').dataset.url)))
     drawBulk()
@@ -9741,7 +9740,7 @@ async function viewReviews() {
     h(
       'div',
       { class: 'section-head rv-head' },
-      pickable.length > 0 && selAll,
+      openItems.length > 0 && selAll,
       { todo: { me: t('Asked of you, until merged'), can: t('You may merge these'), mine: t('Opened by you, until merged'), all: t('Open, whoever opened them, until merged') }[who], all: t('Every merge request, open and merged') }[filter],
       h('span', { class: 'count' }, items.length)
     )
@@ -9757,7 +9756,7 @@ async function viewReviews() {
       )
     )
   const list = h('div', { class: 'rv-list' })
-  const onSelect = () => ((selAll.checked = pickable.every((x) => state.rvSel.has(x.url))), (selAll.indeterminate = !selAll.checked && pickable.some((x) => state.rvSel.has(x.url))), drawBulk())
+  const onSelect = () => ((selAll.checked = openItems.every((x) => state.rvSel.has(x.url))), (selAll.indeterminate = !selAll.checked && openItems.some((x) => state.rvSel.has(x.url))), drawBulk())
   const mergedItems = items.filter((it) => !isOpenMr(it)).sort((a, b) => (b.mergedAt || b.updated) - (a.mergedAt || a.updated))
   if (filter === 'all' && mergedItems.length) {
     // two groups: still open, then merged by day
@@ -9875,8 +9874,6 @@ async function runReviewActions(list, action, root) {
   if (failed.length) toast(failed.join('\n'), 'error', 9000)
   await refreshReviewsAfterAction()
 }
-/** Azure DevOps: its pull requests are only read here so far, so nothing that would change one is offered. */
-const readOnlyMr = (it) => it.provider === 'azure'
 const mrNounShort = (it) => (it.provider === 'gitlab' ? t('merge request') : t('pull request'))
 
 /* ---- the merge queue: merges run in the worker, one at a time per project; rows show where each is ---- */
@@ -9940,7 +9937,7 @@ function applyQueue(r) {
       if (it) Object.assign(it, { state: 'merged', recent: true, watched: true, mergedAt: Date.now() / 1000, ci: ciBusy(it) ? it.ci : 'pending' })
       if (state.tab === 'reviews') renderView({ force: true })
     } else if (j.state === 'failed') toast(t('{ref} was not merged: {error}', { ref, error: j.error }), 'error', 9000)
-    else if (j.state === 'auto') toast(t('{ref} merges by itself when its pipeline passes', { ref }))
+    else if (j.state === 'auto') toast(j.provider === 'azure' ? t('{ref} merges by itself when its policies pass', { ref }) : t('{ref} merges by itself when its pipeline passes', { ref }))
   }
   paintQueueRows()
 }
@@ -10148,7 +10145,7 @@ function reviewRow(it, { onSelect, filter, showRepo = filter === 'all' } = {}) {
   const row = h(
     'div',
     { class: `review-row ${state.rvSel.has(it.url) ? 'sel' : ''} ${done ? 'rv-done' : ''}`, 'data-url': it.url, role: 'button', tabindex: 0, title: t('Open {ref}', { ref: mrRef(it) }), onClick: show, _aim: (pressed) => readAhead(mrDetailKey(it), () => mrDetailRead(it), pressed), onKeydown: (e) => (e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget && (e.preventDefault(), show()) },
-    done || readOnlyMr(it) ? h('span', { class: 'rv-check-gap' }) : check,
+    done ? h('span', { class: 'rv-check-gap' }) : check,
     h('span', { class: 'review-icon', title: it.state === 'merged' ? t('Merged') : it.state === 'closed' ? t('Closed') : t('Open') }, icon('merge', done ? 13 : 15)),
     h(
       'div',
@@ -10190,8 +10187,8 @@ function reviewRow(it, { onSelect, filter, showRepo = filter === 'all' } = {}) {
       'div',
       { class: 'review-actions' },
       h('span', { class: 'rv-result' }),
-      !done && !readOnlyMr(it) && !isMine(it) && !it.myApproved && h('button', { class: 'btn sm rv-approve', title: t('Approve {ref}', { ref: mrRef(it) }), onClick: act('approve') }, icon('check', 12), t('Approve')),
-      !done && !readOnlyMr(it) && h('button', { class: `btn sm rv-merge ${it.myApproved || isMine(it) ? 'primary' : ''}`, title: ciBusy(it) ? (it.provider === 'gitlab' ? t('GitLab merges {ref} as soon as its pipeline passes', { ref: mrRef(it) }) : t('Merges in the background as soon as the pipeline passes (and whatever else it waits for)')) : t('Merge {ref} now (if it can be merged)', { ref: mrRef(it) }), onClick: act('merge') }, icon('merge', 12), ciBusy(it) ? t('Merge when CI passes') : t('Merge now')),
+      !done && !isMine(it) && !it.myApproved && h('button', { class: 'btn sm rv-approve', title: t('Approve {ref}', { ref: mrRef(it) }), onClick: act('approve') }, icon('check', 12), t('Approve')),
+      !done && h('button', { class: `btn sm rv-merge ${it.myApproved || isMine(it) ? 'primary' : ''}`, title: ciBusy(it) ? (it.provider === 'gitlab' ? t('GitLab merges {ref} as soon as its pipeline passes', { ref: mrRef(it) }) : t('Merges in the background as soon as the pipeline passes (and whatever else it waits for)')) : t('Merge {ref} now (if it can be merged)', { ref: mrRef(it) }), onClick: act('merge') }, icon('merge', 12), ciBusy(it) ? t('Merge when CI passes') : t('Merge now')),
       h('button', { class: 'icon-btn', title: t('Open the {noun} in the browser', { noun }), onClick: (e) => (e.stopPropagation(), open()) }, icon('open', 14)),
       h('span', { class: 'review-chev', 'aria-hidden': 'true' }, icon('right', 14))
     )
@@ -10331,7 +10328,7 @@ async function aiReviewModal(it) {
     h('div', { class: 'field' }, h('label', null, t('Instructions')), instructions),
     h('div', { class: 'field' }, h('div', { class: 'ai-msg-head' }, h('label', { class: 'row' }, t('Review'), verdictEl), genBtn), aiWrap(result)),
     status,
-    h('div', { class: 'buttons' }, h('button', { type: 'button', class: 'btn', onClick: close }, t('Close')), h('span', { class: 'grow' }), ...(readOnlyMr(it) ? [] : [postBtns.comment, postBtns.changes, postBtns.approve]))
+    h('div', { class: 'buttons' }, h('button', { type: 'button', class: 'btn', onClick: close }, t('Close')), h('span', { class: 'grow' }), postBtns.comment, postBtns.changes, postBtns.approve)
   )
   const overlay = h('div', { class: 'overlay', onMousedown: (e) => e.target === overlay && !busy && close() }, box)
   mountOverlay(overlay, close)
@@ -11068,7 +11065,7 @@ async function reviewDetailSheet(it, tab = 'overview') {
         busy(b, text)
         const r = await doReviewAction(it, action, options)
         widget.classList.add(`mrw-done-${action}`)
-        toast({ approve: t('Approved: {title}', { title: it.title }), unapprove: t('Approval revoked: {title}', { title: it.title }), merge: r?.state === 'auto' ? t('Set to merge when the pipeline passes: {title}', { title: it.title }) : t('Merged: {title}', { title: it.title }) }[action])
+        toast({ approve: t('Approved: {title}', { title: it.title }), unapprove: t('Approval revoked: {title}', { title: it.title }), merge: r?.state === 'auto' ? it.provider === 'azure' ? t('{ref} merges by itself when its policies pass', { ref: mrRef(it) }) : t('Set to merge when the pipeline passes: {title}', { title: it.title }) : t('Merged: {title}', { title: it.title }) }[action])
         await new Promise((res) => setTimeout(res, 600))
         refreshReviewsAfterAction()
         if (state.sheets.includes(sheet)) {
@@ -11111,7 +11108,6 @@ async function reviewDetailSheet(it, tab = 'overview') {
       )
     )
     if (!open) rows.push(rowEl(d.state === 'merged' ? 'merged' : '', icon(d.state === 'merged' ? 'merge' : 'x', 13), h('span', { class: 'grow' }, h('b', null, d.state === 'merged' ? t('Merged') : t('Closed')))))
-    else if (readOnlyMr(it)) rows.push(rowEl('mrw-merge', icon('merge', 13), h('span', { class: 'grow dim' }, m.reason), h('button', { class: 'btn', onClick: () => openLink(d.url) }, icon('open', 12), t('Open'))))
     else {
       const squash = h('input', { type: 'checkbox' })
       squash.checked = choices.squash ?? !!m.squash
@@ -11128,13 +11124,13 @@ async function reviewDetailSheet(it, tab = 'overview') {
           h(
             'div',
             { class: 'grow mrw-merge-body' },
-            h('div', null, m.autoSet ? h('b', null, t('Set to merge when the pipeline passes')) : m.ready ? h('b', null, t('Ready to merge{target}', { target })) : h('b', null, t('Merge blocked')), !m.ready && !m.autoSet && m.reason && h('span', { class: 'dim' }, ` · ${m.reason}`)),
+            h('div', null, m.autoSet ? h('b', null, it.provider === 'azure' ? t('Auto-complete is set: it merges when its policies pass') : t('Set to merge when the pipeline passes')) : m.ready ? h('b', null, t('Ready to merge{target}', { target })) : h('b', null, t('Merge blocked')), !m.ready && !m.autoSet && m.reason && h('span', { class: 'dim' }, ` · ${m.reason}`)),
             (can || ci === 'running' || ci === 'pending') && h('div', { class: 'mrw-opts' }, h('label', { class: 'check' }, remove, t('Delete source branch')), h('label', { class: 'check' }, squash, t('Squash commits')))
           ),
           m.ready
             ? h('button', { class: 'btn primary mrw-merge-btn', onClick: (e) => act(e.currentTarget, 'merge', opts(), t('Merging…')) }, icon('merge', 12), t('Merge now'))
             : m.canAuto && !m.autoSet
-              ? h('button', { class: 'btn primary mrw-merge-btn', title: t('GitLab merges it as soon as the pipeline passes'), onClick: (e) => act(e.currentTarget, 'merge', { ...opts(), auto: true }, t('Setting…')) }, h('span', { class: 'spinner sm' }), t('Merge when pipeline passes'))
+              ? h('button', { class: 'btn primary mrw-merge-btn', title: it.provider === 'azure' ? t('Azure DevOps merges it as soon as its policies pass') : t('GitLab merges it as soon as the pipeline passes'), onClick: (e) => act(e.currentTarget, 'merge', { ...opts(), auto: true }, t('Setting…')) }, it.provider === 'azure' ? [icon('merge', 12), t('Set auto-complete')] : [h('span', { class: 'spinner sm' }), t('Merge when pipeline passes')])
               : !m.autoSet && (ci === 'running' || ci === 'pending')
                 ? h('button', { class: 'btn primary mrw-merge-btn', title: t('Merges in the background as soon as the pipeline passes (and whatever else it waits for)'), onClick: async (e) => ((e.currentTarget.disabled = true), await queueMerge([it], false, opts()), toast(t('{ref} merges when the pipeline passes', { ref: mrRef(it) }))) }, h('span', { class: 'spinner sm' }), t('Merge when pipeline passes'))
                 : !m.autoSet && h('button', { class: 'btn mrw-merge-btn', disabled: true, title: m.reason || '' }, icon('merge', 12), t('Merge'))
@@ -11178,11 +11174,11 @@ async function reviewDetailSheet(it, tab = 'overview') {
     const bar = h(
       'div',
       { class: 'mrd-bar' },
-      h('span', { class: 'dim grow' }, d.state === 'open' && readOnlyMr(it) ? '' : own ? t('Your own {noun}', { noun: mrNoun(it) }) : d.state !== 'open' ? (d.state === 'merged' ? t('This {noun} is merged', { noun: mrNoun(it) }) : d.state === 'closed' ? t('This {noun} is closed', { noun: mrNoun(it) }) : t('This {noun} is {state}', { noun: mrNoun(it), state: d.state })) : t('Approve and merge are in the box under the description')),
+      h('span', { class: 'dim grow' }, own ? t('Your own {noun}', { noun: mrNoun(it) }) : d.state !== 'open' ? (d.state === 'merged' ? t('This {noun} is merged', { noun: mrNoun(it) }) : d.state === 'closed' ? t('This {noun} is closed', { noun: mrNoun(it) }) : t('This {noun} is {state}', { noun: mrNoun(it), state: d.state })) : t('Approve and merge are in the box under the description')),
       h('button', { class: 'btn', title: t('AI explains what this changes and why, in plain words'), onClick: () => explainSheet({ item: it }) }, icon('wand', 12), t('Explain')),
       h('button', { class: 'btn', onClick: () => aiReviewModal(it) }, icon('wand', 12), t('AI review')),
-      d.state === 'open' && !readOnlyMr(it) && h('button', { class: 'btn', onClick: () => reviewDialog(it, 'comment') }, icon('edit', 12), t('Comment')),
-      d.state === 'open' && !own && !readOnlyMr(it) && h('button', { class: 'btn', onClick: () => reviewDialog(it, 'changes') }, icon('x', 12), t('Request changes'))
+      d.state === 'open' && h('button', { class: 'btn', onClick: () => reviewDialog(it, 'comment') }, icon('edit', 12), t('Comment')),
+      d.state === 'open' && !own && h('button', { class: 'btn', onClick: () => reviewDialog(it, 'changes') }, icon('x', 12), t('Request changes'))
     )
     append(clear(body), [heading(), tabs, pane, bar])
     lock()
@@ -12561,7 +12557,7 @@ async function reviewDiffSheet(it, { file } = {}) {
     keep,
     openIn,
     whole,
-    onLine: readOnlyMr(it) ? undefined : async ({ path: file, side, line, text }) => {
+    onLine: async ({ path: file, side, line, text }) => {
       const r = await dialog({ title: t('Comment on {file}:{line}', { file: basename(file), line }), message: text.slice(0, 200), fields: [{ key: 'body', label: t('Comment'), type: 'textarea' }], ok: t('Comment') })
       if (!r?.body.trim()) return
       try {
