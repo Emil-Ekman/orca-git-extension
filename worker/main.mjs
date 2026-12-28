@@ -826,6 +826,33 @@ async function status(repo, { untracked = 'all' } = {}) {
   return { ...st, state, stashCount, toplevel: toLocator(toplevel), bisect, refsSig, sides }
 }
 
+/**
+ * What `branch`, at commit `oid`, holds that its remote does not: the files changed since the two parted, and how
+ * many commits. Compared with where the branch is pushed; not pushed yet: with its upstream (the branch it
+ * started from), else the remote's default branch. Null when there is nothing to compare with.
+ */
+async function unpushed(repo, args) {
+  const branch = req(args.branch, 'branch')
+  const oid = req(args.oid, 'commit')
+  const { remote, tracking, defaultBranch } = await publishedAt(repo, branch)
+  const commitAt = async (ref) => (await git(repo, ['rev-parse', '--verify', '-q', '--end-of-options', `${ref}^{commit}`], { okCodes: [0, 1, 128] })).trim()
+  const upstream = tracking ? '' : (await git(repo, ['for-each-ref', '--format=%(refname)%09%(upstream)', `refs/heads/${branch}`])).split('\n').map((r) => r.split('\t')).find((r) => r[0] === `refs/heads/${branch}`)?.[1]
+  const refs = [tracking && `refs/remotes/${tracking}`, upstream, defaultBranch && `refs/remotes/${remote}/${defaultBranch}`].filter(Boolean)
+  for (const ref of refs) {
+    const there = await commitAt(ref)
+    if (!there) continue
+    const base = (await git(repo, ['merge-base', there, oid], { okCodes: [0, 1] })).trim()
+    if (!base) continue
+    const [names, count] = await Promise.all([
+      git(repo, ['diff', '--name-status', '-M', '-z', base, oid]),
+      git(repo, ['rev-list', '--count', `${there}..${oid}`])
+    ])
+    const files = parseNameStatus(names)
+    return { against: ref.replace(/^refs\/(remotes|heads)\//, ''), base, head: oid, commits: +count, files: files.slice(0, STATUS_MAX), filesTotal: files.length }
+  }
+  return null
+}
+
 async function diff(repo, { file, staged, untracked, context = 3 }) {
   const f = String(file)
   if (untracked) {
@@ -6344,6 +6371,7 @@ async function workPath(repo, file) {
 
 const ops = {
   status: (r) => status(r),
+  unpushed: (r, a) => unpushed(r, a),
   diff: (r, a) => diff(r, a),
   fileStatus: (r, a) => fileStatus(r, a),
   fileImage: (r, a) => fileImage(r, a),
@@ -6970,7 +6998,7 @@ const ops = {
 }
 
 const READ_ONLY_OPS = new Set(['fileStatus', 'pipeline', 'fileImage', 'fileText', 
-  'status', 'diff', 'log', 'commitShow', 'commitFileDiff', 'refs', 'worktrees', 'stashList', 'stashShow', 'remotes',
+  'status', 'unpushed', 'diff', 'log', 'commitShow', 'commitFileDiff', 'refs', 'worktrees', 'stashList', 'stashShow', 'remotes',
   'configList', 'blame', 'showFile', 'treeFiles', 'compare', 'compareFileDiff', 'reflog', 'cleanPreview', 'submodules',
   'aheadBehind', 'rebaseTodo', 'lastMessage', 'formatPatch', 'ciStatus', 'pipelines', 'pipelineJobs', 'jobLog', 'readWorkFile', 'branchCleanup', 'undoInfo', 'conflictText', 'gitLog', 'commitCheck'
 ])
