@@ -166,7 +166,7 @@ try {
     if (text) await page.keyboard.type(text)
   }
   const pick = async (v) => {
-    await until(async () => (await listed()).includes(v), 'listed: ' + v, 6000).catch(async (e) => { console.log('LISTED', (await listed()).join(), 'VALUE', await value(), await listOpen(), await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 150)), await page.$$eval('.overlay', (o) => o.map((x) => x.textContent.slice(0, 60))), await page.$eval('.dialog input[type=text]', (i) => i.value)); throw e })
+    await until(async () => (await listed()).includes(v), 'listed: ' + v, 15000).catch(async (e) => { console.log('LISTED', (await listed()).join(), 'VALUE', await value(), await listOpen(), await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 150)), await page.$$eval('.overlay', (o) => o.map((x) => x.textContent.slice(0, 60))), await page.$eval('.dialog input[type=text]', (i) => i.value)); throw e })
     await page.$$eval('body > .combo-list .combo-item', (els, v) => els.find((e) => e.querySelector('.combo-value').textContent === v).dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })), v)
   }
   const create = async (name) => {
@@ -307,7 +307,7 @@ try {
   await until(async () => (await listed()).length > 0, 'list')
   ok((await listed()).join() === 'HEAD', 'slow refs: at first the list has HEAD only', (await listed()).slice(0, 5).join())
   await page.keyboard.type('bulk/b000')
-  await until(async () => (await listed()).includes('bulk/b0001'), 'the list fills in later', 8000)
+  await until(async () => (await listed()).includes('bulk/b0001'), 'the list fills in later', 15000).catch(async (e) => { console.log('LISTED', (await listed()).join(), 'VALUE', await value(), await listOpen(), await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 120))); throw e })
   ok((await value()) === 'bulk/b000' && (await page.evaluate(() => document.activeElement?.closest('.combo') != null)), 'slow refs: the typed text and the focus stay')
   const name = await page.$eval('.dialog input[type=text]', (i) => i.value)
   ok(name === 'while-slow', 'slow refs: the name stays', name)

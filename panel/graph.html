@@ -9155,7 +9155,11 @@ async function newBranch(start) {
     starts.refresh?.()
   }
   if (refsReady) fill(state.refs)
-  else Promise.resolve(refsForView()).then((r) => r || call('refs')).then(fill, () => {})
+  else {
+    // the refresh under way, or a read of its own when that one takes long: the first answer fills the list
+    Promise.resolve(refsForView()).then(fill, () => {})
+    call('refs').then(fill, () => {})
+  }
   const r = await dialog({
     title: t('New branch'),
     fields: [
