@@ -248,9 +248,25 @@ function shortPath(full) {
   })
 }
 /**
+ * Windows, a path with spaces or symbols and no short form: a one-line .cmd in Git Control's own temp
+ * folder that starts it by its full path, when that folder can be written plainly; else null.
+ */
+function launcher(full) {
+  const dir = path.join(os.tmpdir(), 'git-control')
+  const file = path.join(dir, `start-${path.basename(full).replace(/[^\w.-]/g, '_')}.cmd`.replace(/\.(cmd|bat|exe|com)\.cmd$/i, '.cmd'))
+  if (!plain(file) || /["%]/.test(full)) return null
+  try {
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(file, `@"${full}" %*\r\n`)
+    return file
+  } catch {
+    return null
+  }
+}
+/**
  * A command line for a terminal on this machine, whose program is named by its full path when one is
- * found: quoted for a POSIX shell; on Windows written plainly (its short form when it has spaces or
- * symbols), as cmd and PowerShell both read a plain path alike. Otherwise the line is left as it is.
+ * found: quoted for a POSIX shell; on Windows written plainly, as cmd and PowerShell both read a plain
+ * path alike (its short form, or a launcher, when it has spaces or symbols). Else the line as it is.
  */
 export async function terminalCommand(line, full) {
   const m = /^(\S+)(.*)$/s.exec(line)
@@ -258,7 +274,7 @@ export async function terminalCommand(line, full) {
   if (!full) return line
   if (plain(full)) return full + m[2]
   if (process.platform !== 'win32') return shq(full) + m[2]
-  const short = await shortPath(full)
+  const short = (await shortPath(full)) || launcher(full)
   return short ? short + m[2] : line
 }
 

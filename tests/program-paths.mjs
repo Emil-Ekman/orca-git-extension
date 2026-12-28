@@ -150,7 +150,9 @@ try {
   const r = await said(handlers['ai.resolve']({ repo }))
   const cmd = terminals[0]?.command || ''
   const word = cmd.startsWith("'") ? cmd.slice(1, cmd.indexOf("'", 1)) : cmd.split(' ')[0]
-  ok(!r.error && path.isAbsolute(word) && fs.existsSync(word) && fs.statSync(word).ino === fs.statSync(codexFile).ino, 'conflict terminal starts codex by its full path', r.error || cmd.slice(0, 200))
+  // on Windows a path with spaces is written in its short form, or as a launcher that names the full path
+  const named = path.isAbsolute(word) && fs.existsSync(word) && (fs.statSync(word).ino === fs.statSync(codexFile).ino || (win && fs.readFileSync(word, 'utf8') === `@"${codexFile}" %*\r\n`))
+  ok(!r.error && named, 'conflict terminal starts codex by its full path', r.error || cmd.slice(0, 200))
 
   ok(marks().length === 0, 'no codex in the repository or a relative PATH entry was started', marks().join(', '))
 
