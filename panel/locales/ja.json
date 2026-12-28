@@ -1603,5 +1603,14 @@
   "{name} is a folder now; nothing was staged": "{name} は現在フォルダーです。何もステージしていません",
   "{name} is a folder now; nothing was unstaged": "{name} は現在フォルダーです。何もステージ解除していません",
   "The repository could not be read just now, so its actions are not offered. Try again.": "現在リポジトリを読み取れないため、操作は表示されません。もう一度お試しください。",
-  "{path} is not a folder": "{path} はフォルダではありません"
+  "{path} is not a folder": "{path} はフォルダではありません",
+  "Model": "モデル",
+  "Agent default": "エージェントの既定",
+  "Other…": "その他…",
+  "Model ID": "モデル ID",
+  "Model ID, e.g. {example}": "モデル ID（例: {example}）",
+  "{model} (not in the list)": "{model}（一覧にありません）",
+  "Use the agent default": "エージェントの既定を使う",
+  "A model ID may hold only letters, digits and . _ - / : @, may not start with -, and has at most 100 characters": "モデル ID に使えるのは英字、数字、. _ - / : @ のみで、- で始めることはできず、100 文字以内です",
+  "The model {model} is not available for {agent} with this account. Choose \"Agent default\" under Model, or another model.": "モデル {model} はこのアカウントの {agent} では使えません。「モデル」で「エージェントの既定」か別のモデルを選んでください。"
 }

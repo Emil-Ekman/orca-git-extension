@@ -1603,5 +1603,14 @@
   "{name} is a folder now; nothing was staged": "{name} เป็นโฟลเดอร์แล้ว จึงไม่ได้ stage อะไรเลย",
   "{name} is a folder now; nothing was unstaged": "{name} เป็นโฟลเดอร์แล้ว จึงไม่ได้ unstage อะไรเลย",
   "The repository could not be read just now, so its actions are not offered. Try again.": "ไม่สามารถอ่าน repository ได้ในขณะนี้ จึงไม่แสดงการดำเนินการ ลองอีกครั้ง",
-  "{path} is not a folder": "{path} ไม่ใช่โฟลเดอร์"
+  "{path} is not a folder": "{path} ไม่ใช่โฟลเดอร์",
+  "Model": "Model",
+  "Agent default": "ค่าเริ่มต้นของ agent",
+  "Other…": "อื่นๆ…",
+  "Model ID": "Model ID",
+  "Model ID, e.g. {example}": "Model ID เช่น {example}",
+  "{model} (not in the list)": "{model} (ไม่อยู่ในรายการ)",
+  "Use the agent default": "ใช้ค่าเริ่มต้นของ agent",
+  "A model ID may hold only letters, digits and . _ - / : @, may not start with -, and has at most 100 characters": "Model ID ใช้ได้เฉพาะตัวอักษร ตัวเลข และ . _ - / : @ ห้ามขึ้นต้นด้วย - และยาวไม่เกิน 100 ตัวอักษร",
+  "The model {model} is not available for {agent} with this account. Choose \"Agent default\" under Model, or another model.": "Model {model} ใช้ไม่ได้กับ {agent} ในบัญชีนี้ เลือก \"ค่าเริ่มต้นของ agent\" ที่ Model หรือเลือก model อื่น"
 }
