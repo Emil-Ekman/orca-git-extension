@@ -1419,6 +1419,7 @@ await step('AI dialog: Model beside Agent, kept per agent, Other… checked, ref
   // another agent: its own kept model, which its list no longer has, stays chosen and is marked
   await page.select('.ai-dialog .ai-row select', 'codex')
   await until(() => page.$eval('.ai-model select', (s) => s.value === 'gpt-gone' && s.selectedOptions[0].textContent === 'gpt-gone (not in the list)'), 'kept model restored and marked as not in the list')
+  await sleep(500) // the dialog has faded in
   await shot('issue42-model-desktop')
   // by keyboard: Other…, then a model ID typed in
   await page.focus('.ai-model select')

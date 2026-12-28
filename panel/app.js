@@ -8582,7 +8582,9 @@ function modelPicker(review) {
 }
 /** A failed run in an AI dialog: the message, and for a model the agent refused, a button back to the default. */
 const aiError = (e, model) =>
-  h('span', { class: 'ai-error' }, icon('alert', 12), e.message, e.modelRefused && model.value() ? [' ', h('button', { type: 'button', class: 'btn sm', onClick: () => model.useDefault() }, t('Use the agent default'))] : null)
+  e.modelRefused && model.value()
+    ? h('div', { class: 'ai-error-wrap' }, h('span', { class: 'ai-error' }, icon('alert', 12), e.message), h('button', { type: 'button', class: 'btn sm', onClick: () => model.useDefault() }, t('Use the agent default')))
+    : h('span', { class: 'ai-error' }, icon('alert', 12), e.message)
 
 async function aiCommitModal({ staged, total, onUse, onCommit }) {
   closeOverlays()
