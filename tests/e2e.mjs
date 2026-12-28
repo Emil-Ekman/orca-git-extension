@@ -1412,7 +1412,7 @@ await step('AI dialog: Model beside Agent, kept per agent, Other… checked, ref
   fakes['ai.models'] = async ({ agent }) => (agent === 'codex' ? { listed: true, models: [{ id: 'gpt-fake-1', name: 'GPT Fake 1' }] } : agent === 'claude' ? { listed: false, models: ['fable', 'opus', 'sonnet', 'haiku'].map((id) => ({ id, name: id })) } : { listed: false, models: [] })
   fakes['ai.commitMessage'] = async (i) => (sent.push(i), i.model === 'no-such-model' ? Promise.reject(new Error('The model no-such-model is not available for Codex with this account. Choose "Agent default" under Model, or another model.\nError: no')) : 'feat: x')
   await clickText('.commit-box .btn', 'AI message')
-  await until(() => page.$eval('.ai-model select option', (o) => o.map((x) => x.textContent).join('|') === 'Agent default|fable|opus|sonnet|haiku|Other…'), 'model list for Claude Code: its default first, its aliases, Other…')
+  await until(() => page.$$eval('.ai-model select option', (o) => o.map((x) => x.textContent).join('|') === 'Agent default|fable|opus|sonnet|haiku|Other…'), 'model list for Claude Code: its default first, its aliases, Other…')
   const lab = await page.$eval('.ai-model select', (s) => document.querySelector(`label[for="${s.id}"]`)?.textContent)
   if (lab !== 'Model') throw new Error('the select has no label: ' + lab)
   if ((await page.$eval('.ai-model select', (s) => s.value)) !== '') throw new Error('not the default at first')
