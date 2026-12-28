@@ -47,7 +47,7 @@ const A = http.createServer((rq, rs) => {
     if (aMode === 'redirect-other') return to(302, `http://127.0.0.1:${portB}/landed${rq.url}`)
     if (aMode === 'redirect-same') return to(301, '/final')
     if (aMode === 'see-other') return to(303, `http://127.0.0.1:${portB}/after-post`)
-    if (aMode === 'loop') return to(302, rq.url)
+    if (aMode === 'loop') return to(302, '/api/v4/x')
     if (aMode === 'gitlab-pat-redirect') {
       // GitLab refuses Bearer for a personal access token; with PRIVATE-TOKEN this host sends it elsewhere
       if (!rq.headers['private-token']) return rs.writeHead(401, { 'Content-Type': 'application/json' }), rs.end('{"message":"401 Unauthorized"}')
