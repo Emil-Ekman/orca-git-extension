@@ -695,6 +695,9 @@
   "Checkout commit?": "¿Checkout del commit?",
   "HEAD will be detached at {hash}. Create a branch if you want to keep new commits.": "HEAD quedará desacoplado en {hash}. Crea una rama si quieres conservar commits nuevos.",
   "Start from": "Partir de",
+  "Current commit": "Commit actual",
+  "Current branch": "Rama actual",
+  "Tag": "Etiqueta",
   "Created {branch}": "{branch} creada",
   "Merge {name} → {branch}": "Fusionar {name} → {branch}",
   "Brings the changes of {name} into {branch}, the branch you are on. If both changed the same lines, you pick what to keep, side by side.": "Trae los cambios de {name} a {branch}, la rama en la que estás. Si ambas cambiaron las mismas líneas, eliges qué conservar, lado a lado.",
@@ -1618,5 +1621,6 @@
   "↑↓ choose · Enter run · Esc close": "↑↓ elegir · Enter ejecutar · Esc cerrar",
   "Commands": "Comandos",
   "Move through the graph": "Moverse por el grafo",
-  "Open the commit": "Abrir el commit"
+  "Open the commit": "Abrir el commit",
+  "{count} more: type to narrow the list": "{count} más: escribe para acotar la lista"
 }

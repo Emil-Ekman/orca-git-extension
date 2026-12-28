@@ -695,6 +695,9 @@
   "Checkout commit?": "签出提交？",
   "HEAD will be detached at {hash}. Create a branch if you want to keep new commits.": "HEAD 将分离于 {hash}。如果想保留新提交，请创建分支。",
   "Start from": "起点",
+  "Current commit": "当前提交",
+  "Current branch": "当前分支",
+  "Tag": "标签",
   "Created {branch}": "已创建 {branch}",
   "Merge {name} → {branch}": "合并 {name} → {branch}",
   "Brings the changes of {name} into {branch}, the branch you are on. If both changed the same lines, you pick what to keep, side by side.": "将 {name} 的更改合并到当前分支 {branch}。如果双方修改了相同的行，你可以并排选择要保留的内容。",
@@ -1618,5 +1621,6 @@
   "↑↓ choose · Enter run · Esc close": "↑↓ 选择 · Enter 运行 · Esc 关闭",
   "Commands": "命令",
   "Move through the graph": "在图中移动",
-  "Open the commit": "打开提交"
+  "Open the commit": "打开提交",
+  "{count} more: type to narrow the list": "还有 {count} 项：输入以缩小列表"
 }

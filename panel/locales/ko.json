@@ -695,6 +695,9 @@
   "Checkout commit?": "커밋을 체크아웃할까요?",
   "HEAD will be detached at {hash}. Create a branch if you want to keep new commits.": "HEAD가 {hash}에서 분리됩니다. 새 커밋을 남기려면 브랜치를 만드세요.",
   "Start from": "시작 지점",
+  "Current commit": "현재 커밋",
+  "Current branch": "현재 브랜치",
+  "Tag": "태그",
   "Created {branch}": "{branch} 만듦",
   "Merge {name} → {branch}": "{name} → {branch} 병합",
   "Brings the changes of {name} into {branch}, the branch you are on. If both changed the same lines, you pick what to keep, side by side.": "{name}의 변경을 현재 브랜치 {branch}(으)로 가져옵니다. 양쪽이 같은 줄을 바꿨다면 나란히 보면서 남길 내용을 고릅니다.",
@@ -1618,5 +1621,6 @@
   "↑↓ choose · Enter run · Esc close": "↑↓ 선택 · Enter 실행 · Esc 닫기",
   "Commands": "명령",
   "Move through the graph": "그래프에서 이동",
-  "Open the commit": "커밋 열기"
+  "Open the commit": "커밋 열기",
+  "{count} more: type to narrow the list": "{count}개 더 있음: 입력해 목록을 좁히세요"
 }

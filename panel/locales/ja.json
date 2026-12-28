@@ -695,6 +695,9 @@
   "Checkout commit?": "コミットをチェックアウトしますか?",
   "HEAD will be detached at {hash}. Create a branch if you want to keep new commits.": "HEAD は {hash} でデタッチされます。新しいコミットを残したい場合はブランチを作成してください。",
   "Start from": "開始点",
+  "Current commit": "現在のコミット",
+  "Current branch": "現在のブランチ",
+  "Tag": "タグ",
   "Created {branch}": "{branch} を作成しました",
   "Merge {name} → {branch}": "{name} → {branch} にマージ",
   "Brings the changes of {name} into {branch}, the branch you are on. If both changed the same lines, you pick what to keep, side by side.": "{name} の変更を現在のブランチ {branch} に取り込みます。両方で同じ行が変更されている場合は、左右に並べて残す内容を選べます。",
@@ -1618,5 +1621,6 @@
   "↑↓ choose · Enter run · Esc close": "↑↓ 選択 · Enter 実行 · Esc 閉じる",
   "Commands": "コマンド",
   "Move through the graph": "グラフ内を移動",
-  "Open the commit": "コミットを開く"
+  "Open the commit": "コミットを開く",
+  "{count} more: type to narrow the list": "ほか {count} 件: 入力すると絞り込めます"
 }
