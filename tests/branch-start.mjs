@@ -75,17 +75,22 @@ try {
       }
     }
   })
-  const realRefs = handlers.refs
-  let refsMode = null // null: as is; { delay } slow; 'fail'
-  handlers.refs = async (a) => {
-    const m = refsMode
-    if (m === 'fail') throw new Error('refs failed (test)')
-    if (m?.delay) await sleep(m.delay)
-    if (m?.fail) throw new Error('refs failed (test)')
-    return realRefs(a)
+  // the panel reads the refs with the git request, op "refs": slowed or refused here
+  const realGit = handlers.git
+  let refsAsked = 0
+  let refsMode = null // null: as is; { delay, fail }
+  handlers.git = async (input) => {
+    const m = input?.op === 'refs' && refsMode
+    if (m) {
+      refsAsked++
+      if (m.delay) await sleep(m.delay)
+      if (m.fail) throw new Error('refs failed (test)')
+    }
+    return realGit(input)
   }
   browser = await puppeteer.launch({ executablePath: CHROME, headless: true })
   const page = await browser.newPage()
+  if (process.env.SLOW) await page.emulateCPUThrottling(+process.env.SLOW)
   await page.setViewport({ width: 1500, height: 900, deviceScaleFactor: 1 })
   const errors = []
   page.on('pageerror', (e) => errors.push(String(e)))
@@ -161,7 +166,7 @@ try {
     if (text) await page.keyboard.type(text)
   }
   const pick = async (v) => {
-    await until(async () => (await listed()).includes(v), 'listed: ' + v, 6000).catch(async (e) => { console.log('LISTED', (await listed()).join(), 'VALUE', await value(), await listOpen()); throw e })
+    await until(async () => (await listed()).includes(v), 'listed: ' + v, 6000).catch(async (e) => { console.log('LISTED', (await listed()).join(), 'VALUE', await value(), await listOpen(), await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 150)), await page.$$eval('.overlay', (o) => o.map((x) => x.textContent.slice(0, 60))), await page.$eval('.dialog input[type=text]', (i) => i.value)); throw e })
     await page.$$eval('body > .combo-list .combo-item', (els, v) => els.find((e) => e.querySelector('.combo-value').textContent === v).dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })), v)
   }
   const create = async (name) => {
@@ -289,8 +294,10 @@ try {
   // 5. slow refs: the dialog opens at once, typing stays, the list fills in later
   refsMode = { delay: 2500 }
   git(repo, 'branch', 'marker-1') // the refs changed: the panel reads them again
+  refsAsked = 0
   await page.$eval('[title="Refresh"]', (b) => b.click())
-  await sleep(200)
+  await until(async () => refsAsked > 0 || (await page.$eval('[title="Refresh"]', (b) => b.click()), await sleep(700), refsAsked > 0), 'the refs read again')
+  await until(() => page.$eval('.branch-chip', (b) => b.disabled), 'the panel waits for the refs (actions on refs off)')
   t0 = Date.now()
   await openDialog()
   const slowOpen = Date.now() - t0
@@ -308,11 +315,14 @@ try {
   await create('while-slow')
   ok(at('while-slow') === c1, 'slow refs: created from the typed branch')
 
+  await until(() => page.$eval('.branch-chip', (b) => !b.disabled), 'the refs read after the slow part')
   // 6. failing refs (read while the dialog is open, then refused): HEAD only, a typed ref still works
   refsMode = { delay: 1000, fail: true }
   git(repo, 'branch', 'marker-2')
+  refsAsked = 0
   await page.$eval('[title="Refresh"]', (b) => b.click())
-  await sleep(200)
+  await until(async () => refsAsked > 0 || (await page.$eval('[title="Refresh"]', (b) => b.click()), await sleep(700), refsAsked > 0), 'the refs read again')
+  await until(() => page.$eval('.branch-chip', (b) => b.disabled), 'the panel waits for the refs (actions on refs off)')
   await openDialog()
   await setName('while-failing')
   await page.focus(START)

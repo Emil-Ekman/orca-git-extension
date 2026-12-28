@@ -5279,7 +5279,9 @@ async function renderView({ force = false } = {}) {
     field.value = typing.value
     field.dispatchEvent(new Event('input', { bubbles: true }))
   }
-  if (field && field.isConnected && document.activeElement !== field) {
+  // only when the focus was lost with the old view: not when the person moved on to another field meanwhile (a dialog's next one)
+  const now = document.activeElement
+  if (field && field.isConnected && now !== field && (!now || now === document.body || !now.isConnected)) {
     field.focus({ preventScroll: true })
     try {
       if (caret) field.setSelectionRange(caret[0], caret[1])
