@@ -34,7 +34,9 @@ its whole history with each change, and who wrote each line (newer lines are war
 ### Commit
 The Commit tab lists your changes on the left and the selected file's diff on the right. Stage whole
 files or single hunks, write the message (or let **AI message** draft it), and commit. When nothing is
-left to commit but commits wait on your machine, the same button becomes **Push**. Before committing,
+left to commit but commits wait on your machine, the same button becomes **Push**. **Committed, not pushed**
+lists every file those commits change, each with one diff over all of them, so you can review the whole
+branch before you push it or open a merge request. Before committing,
 Git Control takes a second look: a secrets file, a token or key being added, a very big file, or a commit
 straight to a shared main branch is pointed out first. **Ctrl+Z** undoes the last action.
 

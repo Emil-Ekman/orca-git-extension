@@ -381,6 +381,19 @@ try {
     await page.evaluate(() => [...document.querySelectorAll('.fold-head')].find((h) => h.textContent.includes('Changes')).click())
     await until(() => page.$$eval('#main .item', (r) => r.some((x) => x.textContent.includes('f1.txt'))), 'files back')
   })
+  await step('commits not pushed show as one list of files, each with one diff over all of them', async () => {
+    const row = '.item[data-change-kind="compareFile"]'
+    await until(() => page.$$eval(row, (r) => r.length === 1 && r[0].dataset.path === 'f5.txt'), 'f5.txt listed once for its 18 commits')
+    const head = await page.evaluate(() => { const h = [...document.querySelectorAll('.fold-head')].at(-1); return [h.textContent, h.querySelector('[title*="commits"]')?.title] })
+    if (!head[0].startsWith('Committed, not pushed') || head[1] !== '18 commits not in origin/main') throw new Error(JSON.stringify(head))
+    await page.screenshot({ path: path.join(SHOTS, 'side-committed.png') })
+    await page.click(row)
+    await until(() => page.evaluate(() => { const s = document.querySelector('.sheet'); return s?.textContent.includes('17') && !s.querySelector('[title="Stage file"], [title="Discard file"]') }), 'the last state of f5.txt, with nothing to stage')
+    await page.click('.sheet .changes-file-nav button')
+    await until(() => page.evaluate(() => document.querySelector('.sheet .sheet-title')?.textContent.includes('f1.txt')), 'Previous file goes on to the changes above')
+    await page.keyboard.press('Escape')
+    await until(() => page.evaluate(() => !document.querySelector('.sheet')), 'closed')
+  })
   await step('a wide sidebar keeps its own layout: repository, toolbar and branch on separate rows', async () => {
     await page.setViewport({ width: 935, height: 820 })
     await new Promise((r) => setTimeout(r, 300))

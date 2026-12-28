@@ -306,7 +306,7 @@ async function request(name, input, timeoutMs = 30000) {
 const AHEAD_KEEPS = new Set([
   'answer.part', 'ai.models', 'ui.language', 'ui.changesDiffInTab', 'ui.pending', 'graph.visible', 'tab.touch', 'tab.verify', 'changes.layout', 'changes.select', 'servers.repos', 'repos.overview',
   'repo.resolve', 'repo.inside', 'repo.task', 'mr.branch', 'reviews.list', 'reviews.queueState', 'reviews.detail', 'reviews.diff', 'reviews.checkout', 'reviews.moreMerged', 'reviews.members',
-  ...['status', 'refs', 'log', 'ciStatus', 'pipelines', 'pipeline', 'pipelineJobs', 'jobLog', 'commitShow', 'commitFileDiff', 'fileImage',
+  ...['status', 'unpushed', 'refs', 'log', 'ciStatus', 'pipelines', 'pipeline', 'pipelineJobs', 'jobLog', 'commitShow', 'commitFileDiff', 'fileImage',
     'fileStatus', 'diff', 'fileText', 'conflictText', 'worktrees', 'stashList', 'reflog', 'configList', 'remotes', 'submodules'].map((op) => `git:${op}`)
 ])
 const httpText = (host) => t('{host} uses http, not https, so the saved Git login would travel unencrypted. Git Control sends it there only after you allow it for this server.', { host })
@@ -5123,14 +5123,14 @@ fullTab(() => {
 })
 const changesDiffsOpening = new Set() // repository, kind and file of each tab being opened: a double click opens one
 
-function fileRow(f, { staged, onClick, actions, depth }) {
+function fileRow(f, { staged, kind = f.conflict ? 'conflict' : staged ? 'index' : 'worktree', onClick, actions, depth }) {
   const letter = f.conflict ? 'U' : f.untracked ? '?' : staged ? f.x : f.y === '.' ? f.x : f.y
   const name = basename(f.path)
   const inTree = depth != null
   const dir = inTree ? '' : dirname(f.path)
   return h(
     'div',
-    { class: 'item', style: inTree ? treeIndent(depth) : null, title: f.orig ? `${f.orig} → ${f.path}` : f.path, 'data-path': f.path, 'data-staged': staged ? '1' : '0', 'data-change-kind': f.conflict ? 'conflict' : staged ? 'index' : 'worktree', onClick: (e) => (markSelected(e.currentTarget), onClick && onClick(e)) },
+    { class: 'item', style: inTree ? treeIndent(depth) : null, title: f.orig ? `${f.orig} → ${f.path}` : f.path, 'data-path': f.path, 'data-staged': staged ? '1' : '0', 'data-change-kind': kind, onClick: (e) => (markSelected(e.currentTarget), onClick && onClick(e)) },
     inTree && h('span', { class: 'tree-twist' }),
     h('span', { class: `status-letter s-${letter}`, title: f.untracked ? t('Untracked') : '' }, f.untracked ? 'U' : letter),
     h('span', { class: 'file-name' }, name),
@@ -5141,13 +5141,14 @@ function fileRow(f, { staged, onClick, actions, depth }) {
 }
 
 /**
- * A click on a file in Changes: its working-tree diff, or for a row under Staged its staged diff. With the
+ * A click on a file in Changes: its working-tree diff, for a row under Staged its staged diff, and for a
+ * committed one (`range`: the two commits) its diff over all commits not pushed. With the
  * setting on, a plain mouse click (no Ctrl, Shift, Alt or Meta) opens it in its own tab through Detach, or brings
  * back the tab already open for it; modified clicks, the arrow keys and a redraw keep the inline preview, as does
  * a page that cannot open Orca tabs and a tab that could not be opened. The repository is the one shown at the click.
  */
-async function openChangesDiff(f, event, staged = false) {
-  const sheet = { kind: staged ? 'index' : 'worktree', file: f.path }
+async function openChangesDiff(f, event, staged = false, range = null) {
+  const sheet = range ? { kind: 'compareFile', a: range.base, b: range.head, file: f.path } : { kind: staged ? 'index' : 'worktree', file: f.path }
   const selection = state.changesSel
   // A redraw must not refill the preview while a click is opening this diff.
   if (refilling && openingChangesDiff === selection) return
@@ -5183,6 +5184,10 @@ async function openChangesDiff(f, event, staged = false) {
     row.click()
     row.scrollIntoView({ block: 'nearest' })
   })
+  if (range) {
+    const d = diffFromSpec(sheet)
+    return showDiff(f.path, d.loader, d.actions, undefined, d.images, { ...d.whole, spec: sheet, fileNav })
+  }
   return showDiff(
     f.path,
     () => call('diff', { file: f.path, staged, untracked: f.untracked }),
@@ -5411,6 +5416,34 @@ function workspaceChanges(root, folder) {
   return root
 }
 
+const unpushedReads = lastAnswers(8)
+let lastUnpushed = null
+/**
+ * The commits not pushed yet (null: none to show), or undefined while they are read; `onRead` gets the new answer.
+ * A fetch may move what they are compared with: the last answer for the same commit stays until the new one is in.
+ */
+function unpushedNow(onRead) {
+  const st = state.status
+  if (!st.branch || !st.oid) return null
+  const at = JSON.stringify([state.repo, st.branch, st.oid])
+  const key = JSON.stringify([at, st.upstream, st.refsSig])
+  let read = unpushedReads.get(key)
+  if (!read) {
+    read = {}
+    read.done = call('unpushed', { branch: st.branch, oid: st.oid }).then(
+      (value) => {
+        read.value = value
+        lastUnpushed = { at, value }
+      },
+      () => unpushedReads.get(key) === read && unpushedReads.delete(key)
+    )
+    unpushedReads.set(key, read)
+  }
+  if ('value' in read) return read.value
+  read.done.then(() => 'value' in read && onRead(read.value))
+  return lastUnpushed?.at === at ? lastUnpushed.value : undefined
+}
+
 async function viewChanges() {
   const st = state.status
   const { conflicts, staged, changes: unstaged } = changeGroups(st.files)
@@ -5432,14 +5465,72 @@ async function viewChanges() {
     root.append(h('div', { class: 'segmented changes-scope' }, scope(false, t('This repository')), scope(true, t('All repositories'))))
     if (all) return workspaceChanges(root, group)
   }
+  const folded = store.get('commitFolds', {}) || {}
+  const foldHead = (key, ...kids) => {
+    const head = h('div', { class: `section-head fold-head ${folded[key] ? 'folded' : ''}`, role: 'button', tabindex: 0, 'aria-expanded': !folded[key], title: folded[key] ? t('Show the files') : t('Hide the files') }, h('span', { class: 'fold-chev' }, icon('down', 12)), ...kids)
+    const toggle = (e) => {
+      if (e.target.closest('.actions')) return
+      store.set('commitFolds', { ...folded, [key]: !folded[key] })
+      renderView({ force: true })
+    }
+    head.addEventListener('click', toggle)
+    head.addEventListener('keydown', (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggle(e)))
+    return head
+  }
+  const asTree = store.get('changesView', 'list') === 'tree'
+  const viewToggleHome = unstaged.length ? 'changes' : staged.length ? 'staged' : conflicts.length ? 'conflicts' : 'committed'
+  const viewToggle = (key) =>
+    key === viewToggleHome &&
+    iconBtn(asTree ? 'listFlat' : 'listTree', asTree ? t('View as list') : t('View as tree'), () => (store.set('changesView', asTree ? 'list' : 'tree'), renderView({ force: true })), { class: 'icon-btn view-toggle' })
+  const fileList = (key, files, row, dirActions, into = root) => {
+    if (folded[key]) return
+    append(into, asTree ? fileTree(files, { key, row, dirActions }) : files.map((f) => row(f)))
+  }
+  const drawCommitted = (box, r) => {
+    const n = r.commits
+    const about = n === 1 ? t('{n} commit not in {branch}', { n, branch: r.against }) : t('{n} commits not in {branch}', { n, branch: r.against })
+    box.append(foldHead('committed', h('span', { title: about }, t('Committed, not pushed')), h('span', { class: 'count' }, r.filesTotal), h('div', { class: 'actions' }, viewToggle('committed'))))
+    fileList('committed', r.files.map((f) => ({ ...f, x: f.status, y: '.' })), (f, depth) =>
+      fileRow(f, {
+        kind: 'compareFile',
+        depth,
+        onClick: (e) => openChangesDiff(f, e, false, r),
+        actions: [iconBtn('more', t('More'), (e) => menu(e.currentTarget, [
+          { label: t('Blame'), icon: 'user', onClick: () => blameSheet(f.path, f.status === 'D' ? r.base : r.head) },
+          { label: t('File history'), icon: 'history', onClick: () => fileHistory(f.path) },
+          { label: t('Copy path'), icon: 'copy', onClick: () => copy(f.path) }
+        ]))]
+      }), undefined, box)
+    if (r.filesTotal > r.files.length && !folded.committed) box.append(h('div', { class: 'section-head' }, t('Showing {shown} of {total} changed files', { shown: r.files.length, total: r.filesTotal })))
+  }
+
+  let committed = null
   const finish = (hint) => {
+    const committedBox = h('div')
+    root.append(committedBox)
     const view = IN_TAB ? splitWrap(root, hint) : root
+    let drawn
+    const showCommitted = (r) => {
+      drawn = JSON.stringify(r)
+      committed = r?.files || []
+      clear(committedBox)
+      if (r?.commits) drawCommitted(committedBox, r)
+    }
+    const known = unpushedNow((r) => {
+      if (JSON.stringify(r) === drawn) return
+      showCommitted(r)
+      if (!root.isConnected) return
+      if (state.changesSel?.kind === 'compareFile') view._restoreChanges()
+      else syncChangesNav()
+    })
+    if (known !== undefined) showCommitted(known)
     view._restoreChanges = () => {
       publishChangesLayout()
       restoreDetachedSelection()
       const sel = state.changesSel
       if (!sel) return
-      const files = sel.kind === 'index' ? staged : sel.kind === 'conflict' ? conflicts : unstaged
+      if (sel.kind === 'compareFile' && !committed) return
+      const files = sel.kind === 'compareFile' ? committed : sel.kind === 'index' ? staged : sel.kind === 'conflict' ? conflicts : unstaged
       if (!files.some((f) => f.path === sel.file)) {
         state.changesSel = null
         if (sameChange(state.sheets.at(-1)?.changesDiff, sel)) closeSheet()
@@ -5600,27 +5691,6 @@ async function viewChanges() {
     return finish()
   }
 
-  const folded = store.get('commitFolds', {}) || {}
-  const foldHead = (key, ...kids) => {
-    const head = h('div', { class: `section-head fold-head ${folded[key] ? 'folded' : ''}`, role: 'button', tabindex: 0, 'aria-expanded': !folded[key], title: folded[key] ? t('Show the files') : t('Hide the files') }, h('span', { class: 'fold-chev' }, icon('down', 12)), ...kids)
-    const toggle = (e) => {
-      if (e.target.closest('.actions')) return
-      store.set('commitFolds', { ...folded, [key]: !folded[key] })
-      renderView({ force: true })
-    }
-    head.addEventListener('click', toggle)
-    head.addEventListener('keydown', (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggle(e)))
-    return head
-  }
-  const asTree = store.get('changesView', 'list') === 'tree'
-  const viewToggleHome = unstaged.length ? 'changes' : staged.length ? 'staged' : 'conflicts'
-  const viewToggle = (key) =>
-    key === viewToggleHome &&
-    iconBtn(asTree ? 'listFlat' : 'listTree', asTree ? t('View as list') : t('View as tree'), () => (store.set('changesView', asTree ? 'list' : 'tree'), renderView({ force: true })), { class: 'icon-btn view-toggle' })
-  const fileList = (key, files, row, dirActions) => {
-    if (folded[key]) return
-    append(root, asTree ? fileTree(files, { key, row, dirActions }) : files.map((f) => row(f)))
-  }
   const paths = (list) => list.map((f) => f.path)
 
   if (conflicts.length) {

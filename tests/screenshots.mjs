@@ -383,6 +383,7 @@ try {
   await clickText('.changes-list .item', 'filters.ts')
   await until(() => page.$('.diff-pane .dv .l').then(Boolean), 'diff shown')
   await page.$eval('.commit-box textarea', (t) => ((t.value = 'feat(search): in-stock filter and sort order'), t.dispatchEvent(new Event('input', { bubbles: true }))))
+  await until(() => page.$$eval('.fold-head', (h) => h.some((x) => x.textContent.startsWith('Committed'))), 'commits not pushed listed')
   await shot('commit')
 
   // 3. a merge request read in full before deciding

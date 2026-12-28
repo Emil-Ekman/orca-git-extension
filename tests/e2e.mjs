@@ -574,6 +574,31 @@ await step('Commit tab: files as a folder tree, a folder staged at once, the cho
   await until(() => page.evaluate(() => document.body.textContent.includes('Working tree clean')), 'clean again')
 })
 
+await step('Commit tab: committed files not pushed can be reviewed with a clean working tree, and stay selected', async () => {
+  const start = g('rev-parse', 'HEAD')
+  write('review-me.txt', 'first\n')
+  g('add', '.'); g('commit', '-qm', 'Review me')
+  write('review-me.txt', 'first\nsecond\n')
+  g('commit', '-qam', 'Review me again')
+  await refresh()
+  await tab('Commit')
+  const row = '.item[data-change-kind="compareFile"][data-path="review-me.txt"]'
+  await until(() => page.$(row).then(Boolean), 'the committed file listed')
+  if (!(await page.evaluate(() => document.body.textContent.includes('Working tree clean')))) throw new Error('the tree is not clean')
+  await clickSel(row)
+  const shown = () => page.evaluate((r) => { const p = document.querySelector('.diff-pane').textContent; return p.includes('first') && p.includes('second') && !!document.querySelector(r + '.sel') }, row)
+  await until(shown, 'both commits in one diff')
+  await shot('commit-not-pushed')
+  write('review-extra.txt', 'more\n')
+  await refresh()
+  await until(() => page.$('.item[data-path="review-extra.txt"]').then(Boolean), 'the new change listed')
+  await until(shown, 'the committed file still selected and shown')
+  rmSync(path.join(repo, 'review-extra.txt'))
+  g('reset', '-q', '--hard', start)
+  await refresh()
+  await until(async () => !(await page.$(row)), 'gone with its commits')
+})
+
 await step('creates a branch from the sidebar', async () => {
   await clickSel('#side [title="New branch"]')
   await dialogOpen()

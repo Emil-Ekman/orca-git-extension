@@ -200,6 +200,30 @@ try {
   const sheetShows = (page, file) => page.evaluate((f) => [...document.querySelectorAll('.sheet .sheet-title')].some((x) => x.textContent === f), file)
   const text = (page) => page.evaluate(() => document.body.innerText)
 
+  // ---------- a committed file, not pushed ----------
+  {
+    SETTINGS.openChangesDiffInTab = true
+    const head = g('rev-parse', 'HEAD')
+    const base = g('rev-parse', 'HEAD~1')
+    const range = { against: 'origin/main', base, head, commits: 1, files: [{ status: 'M', path: 'c.txt' }], filesTotal: 1 }
+    const full = await openFull({ stubs: { 'git:unpushed': () => range } })
+    const committed = '#main .item[data-path="c.txt"][data-change-kind="compareFile"]'
+    await until(() => full.page.$(committed), 'the committed file listed')
+    await full.page.click(committed)
+    await until(() => detaches(full.calls).length === 1, 'the committed file detached')
+    ok(JSON.stringify(detaches(full.calls)[0].sheet) === JSON.stringify({ kind: 'compareFile', a: base, b: head, file: 'c.txt' }), 'setting on: a committed file opens in its own tab, with both commits', JSON.stringify(detaches(full.calls)[0].sheet))
+    await until(() => full.page.$(committed + '.sel'), 'the row marked')
+    write('later.txt', 'later\n')
+    await full.page.click('#toolbar button[aria-label="Refresh"]')
+    await until(() => full.page.$('#main .item[data-path="later.txt"]'), 'the list drawn again')
+    await sleep(400)
+    ok(!!(await full.page.$(committed + '.sel')) && !(await full.page.$('.diff-pane .sheet-head')) && detaches(full.calls).length === 1, 'setting on: a redraw keeps the row marked and opens nothing again')
+    ok(!full.errors.length, 'committed file: no page errors', full.errors.join(' | '))
+    await full.page.close()
+    rmSync(path.join(repo, 'later.txt'))
+    delete SETTINGS.openChangesDiffInTab
+  }
+
   // ---------- the default: the inline preview, as before ----------
   {
     const full = await openFull()
