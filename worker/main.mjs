@@ -15,9 +15,38 @@ const LOCAL_TIMEOUT = 30_000
  * Any address in a text with its login hidden: scheme://user:password@host becomes scheme://•••@host. A password
  * may hold a "/" (written unescaped): after "user:", everything up to the "@" is the password, unless it is a port
  * followed by a path (https://host:8080/a@b is a host, a port and a path).
+ * Every part has a bounded length, so a long odd text (a diff) takes linear time, not quadratic.
  */
-export const LOGIN_IN_URL = /\b([a-z][a-z0-9+.-]*:\/\/)(?:[^\s/@:]*:(?!\d*(?:[/?#\s]|$))[^\s@]*|[^\s/@]+)@/gi
+export const LOGIN_IN_URL = /\b([a-z][a-z0-9+.-]{0,31}:\/\/)(?:[^\s/@:]{0,256}:(?!\d{0,5}(?:[/?#\s]|$))[^\s@]{0,256}|[^\s/@]{1,256})@/gi
 export const maskLogin = (text) => String(text).replace(LOGIN_IN_URL, '$1•••@')
+/**
+ * For a text whose answer is written back (Resolve with AI): each login replaced by its own placeholder (the
+ * same login the same one, with a random part), and `restore` that puts them back in the answer. `restore`
+ * throws when a placeholder is missing, changed or added, so a spoiled answer is never written.
+ */
+export function hideLogins(text) {
+  const tag = randomBytes(4).toString('hex')
+  const ids = new Map()
+  const hidden = String(text).replace(LOGIN_IN_URL, (m, scheme) => {
+    const login = m.slice(scheme.length, -1)
+    if (!ids.has(login)) ids.set(login, `LOGIN_${ids.size + 1}_${tag}`)
+    return `${scheme}${ids.get(login)}@`
+  })
+  const back = new Map([...ids].map(([l, id]) => [id, l]))
+  // the lines outside the conflicts are kept by any resolution: their placeholders must all come back
+  const kept = hidden.replace(/^<<<<<<< [^]*?^>>>>>>> .*$/gm, '')
+  const lookalikes = (t) => (t.replace(new RegExp(`LOGIN_\\d+_${tag}`, 'g'), '').match(/LOGIN_\d+_/gi) || []).length
+  const restore = (answer) => {
+    // ours, but not exactly one we gave followed by its "@": changed, or made up
+    for (const m of answer.matchAll(new RegExp(`LOGIN[\\W_]*\\d*[\\W_]*${tag}.?`, 'gi'))) if (!back.has(m[0].slice(0, -1)) || !m[0].endsWith('@')) throw new Error('changed')
+    // a placeholder with its code cut or changed: more such look-alikes than the file had
+    if (lookalikes(answer) > lookalikes(hidden)) throw new Error('changed')
+    for (const id of back.keys()) if (kept.includes(id) && !answer.includes(id)) throw new Error('dropped')
+    if (answer.split('•••@').length > hidden.split('•••@').length) throw new Error('masked')
+    return answer.replace(new RegExp(`LOGIN_\\d+_${tag}`, 'g'), (id) => back.get(id))
+  }
+  return { hidden, restore, count: ids.size }
+}
 class GitError extends Error {
   constructor(message) {
     super(maskLogin(message))
@@ -2044,7 +2073,7 @@ function aiFolder() {
 
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g // colour codes
 /** One prompt to one agent CLI: the prompt on stdin, the answer on stdout. */
-async function askAI(a, prompt, opts) {
+async function askAI(a, prompt, opts = {}) {
   // the agents run on this machine, also for a repository on a remote host: the folder is local
   // never the repository's folder (opts.cwd is not used): only the prompt reaches the agent
   const dir = aiFolder()
@@ -2052,7 +2081,7 @@ async function askAI(a, prompt, opts) {
     const prog = await agentProgram(a)
     if (!prog) return { code: -1, stdout: '', stderr: `${a.bin} not found` }
     // a login in an address (a remote in a config file of the diff) is not the agent's to read
-    const run = (args) => runProc(prog.bin, args, { ...opts, cwd: dir, localCwd: true, env: prog.env, input: maskLogin(prompt) })
+    const run = (args) => runProc(prog.bin, args, { ...opts, cwd: dir, localCwd: true, env: prog.env, input: opts.loginsHidden ? prompt : maskLogin(prompt) })
     const drop = new Set()
     let args = argsOf(a)
     let r = await run(args)
@@ -2312,6 +2341,8 @@ const httpServers = () => (httpAllowed ||= storageGet(HTTP_KEY).then((v) => new 
 export const httpServer = (where) => `${String(where.hostname).toLowerCase()}:${/:(\d+)$/.exec(where.host)?.[1] || '80'}`
 /** A name that means "this machine": localhost, a .localhost name, 127.x.x.x. */
 export const isLoopback = (name) => /^(localhost|[\w.-]+\.localhost|127(\.\d{1,3}){3})\.?$/i.test(String(name))
+/** Whether requests for this remote go over http: Bitbucket Cloud's and github.com's APIs are https whatever the remote says (apiBase). */
+const overHttp = (where) => where.protocol === 'http' && where.kind !== 'bitbucket' && !(where.kind === 'github' && where.hostname === 'github.com')
 /**
  * Why the saved Git login is not sent to this server now, or null. Over https always sent. Over http only once
  * the person allowed this server (its name and port), or to this machine itself for a repository on this machine.
@@ -2320,8 +2351,6 @@ export const isLoopback = (name) => /^(localhost|[\w.-]+\.localhost|127(\.\d{1,3
  * machine of the server's network as this computer resolves it). The server's own login is never read for http at
  * all (gitCredential): only this computer's, under the same allowance as a local repository.
  */
-/** Whether requests for this remote go over http: Bitbucket Cloud's and github.com's APIs are https whatever the remote says (apiBase). */
-const overHttp = (where) => where.protocol === 'http' && where.kind !== 'bitbucket' && !(where.kind === 'github' && where.hostname === 'github.com')
 export async function httpBlock(where) {
   if (!overHttp(where)) return null
   const host = where.host
@@ -5396,16 +5425,25 @@ async function aiResolveFile(repo, file, agent) {
   if (text.length > 200_000) throw new GitError(`${file} is too large for AI (over 200 KB)`)
   const st = await status(repo, { untracked: 'normal' }).catch(() => null)
   const s = st?.sides || {}
+  const logins = hideLogins(text)
   const prompt = [
     `Resolve the git merge conflicts in the file below (${file}).`,
     `"Current" (between <<<<<<< and =======) is ${s.current || 'HEAD'}; "Incoming" (between ======= and >>>>>>>) is ${s.incoming || 'the other side'}.`,
     'Keep the intent of both sides: combine them when both changes are needed, otherwise keep the one that is clearly right.',
     'Output ONLY the complete resolved file: no conflict markers, no code fences, no explanations.',
-    `\n${text}`
+    logins.count ? 'Keep every LOGIN_<number>_<code> placeholder in the addresses exactly as it is.' : '',
+    `\n${logins.hidden}`
   ].join('\n')
-  const r = await askAI(a, prompt, { timeout: 110_000 })
+  // the agent gets placeholders for the logins in addresses, and the answer gets the logins back:
+  // the file's own addresses are written unchanged, and no login reaches the agent
+  const r = await askAI(a, prompt, { timeout: 110_000, loginsHidden: true })
   if (r.code !== 0) throw aiFailure(a, r)
   let out = r.stdout.replace(/^\s*```[\w-]*\n/, '').replace(/\n```\s*$/, '')
+  try {
+    out = logins.restore(out)
+  } catch {
+    throw new GitError(`${a.name} changed or dropped a login placeholder in an address of ${file}, so its answer was not used and nothing was written. Resolve this file by hand or try again.`)
+  }
   if (/^(<<<<<<<|>>>>>>>) /m.test(out)) throw new GitError(`${a.name} left conflict markers in ${file}`)
   if (!out.trim() && text.trim()) throw new GitError(`${a.name} returned nothing for ${file}`)
   if (text.endsWith('\n') && !out.endsWith('\n')) out += '\n'

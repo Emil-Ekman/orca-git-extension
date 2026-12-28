@@ -261,6 +261,13 @@ try {
       ['https://h/@scope/pkg', 'https://h/@scope/pkg']
     ]
     for (const [i, o] of cases) ok(mod.maskLogin(i) === o, `masked: ${i}`, mod.maskLogin(i))
+    // long odd texts (a diff) take linear time: 0.28.2 took seconds on 200,000 characters
+    for (const [name, text] of [['a.', 'a.'.repeat(100_000)], ['x://a:', 'x://a:'.repeat(34_000)], ['x://', 'x://'.repeat(50_000)]]) {
+      const t0 = performance.now()
+      mod.maskLogin(text)
+      const ms = performance.now() - t0
+      ok(ms < 1000, `masking ${text.length} characters of "${name}" repeated is fast`, `${ms.toFixed(0)} ms`)
+    }
     const repo = makeRepo('mask')
     const dest = path.join(W, 'clone-target')
     const url = `http://user:se/cret@127.0.0.1:${portB}/nothing.git`
