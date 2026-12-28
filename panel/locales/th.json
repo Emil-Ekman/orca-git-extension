@@ -1621,5 +1621,6 @@
   "↑↓ choose · Enter run · Esc close": "↑↓ เลือก · Enter รัน · Esc ปิด",
   "Commands": "คำสั่ง",
   "Move through the graph": "เลื่อนในกราฟ",
-  "Open the commit": "เปิด commit"
+  "Open the commit": "เปิด commit",
+  "{count} more: type to narrow the list": "อีก {count} รายการ: พิมพ์เพื่อกรองรายการ"
 }

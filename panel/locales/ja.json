@@ -1621,5 +1621,6 @@
   "↑↓ choose · Enter run · Esc close": "↑↓ 選択 · Enter 実行 · Esc 閉じる",
   "Commands": "コマンド",
   "Move through the graph": "グラフ内を移動",
-  "Open the commit": "コミットを開く"
+  "Open the commit": "コミットを開く",
+  "{count} more: type to narrow the list": "ほか {count} 件: 入力すると絞り込めます"
 }

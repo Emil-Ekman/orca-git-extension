@@ -610,8 +610,10 @@ function dialog({ title, message, content, fields = [], ok = t('OK'), danger = f
  * A pick sets the value and sends a synthetic (untrusted) `input` event; typing sends trusted ones.
  * `allOnFocus`: focusing lists every item, even when the field already holds one of them.
  * `showEmpty`: typing something that matches nothing shows the `empty` text instead of closing the list.
+ * `limit`: draw at most this many, then a line saying how many more there are (typing narrows them).
+ * Items may arrive later: push them into `items` and call `items.refresh()`; an open list redraws.
  */
-function combo(input, items, { empty = t('No match: type the host or user@host'), allOnFocus = false, showEmpty = false } = {}) {
+function combo(input, items, { empty = t('No match: type the host or user@host'), allOnFocus = false, showEmpty = false, limit = Infinity } = {}) {
   const list = h('div', { class: 'combo-list', role: 'listbox' })
   const caret = h('button', { type: 'button', class: 'combo-caret', tabindex: '-1', 'aria-label': t('Show suggestions'), onMousedown: (e) => (e.preventDefault(), input.disabled || (list.hidden ? (input.focus(), show(true)) : hide())) }, icon('down', 12))
   const wrap = h('div', { class: 'combo' }, input, caret, list)
@@ -619,7 +621,11 @@ function combo(input, items, { empty = t('No match: type the host or user@host')
   input.setAttribute('aria-autocomplete', 'list')
   list.hidden = true
   let shown = []
+  let more = 0
+  let all0 = false
   let active = -1
+  let dismissed = false // Esc closed it: items that arrive later do not open it again
+  items.refresh = () => (!list.hidden || (document.activeElement === input && !dismissed)) && show(all0)
   const pick = (it) => {
     input.value = it.value
     hide()
@@ -639,18 +645,22 @@ function combo(input, items, { empty = t('No match: type the host or user@host')
         )
       )
     )
+    if (more) list.append(h('div', { class: 'combo-empty' }, t('{count} more: type to narrow the list', { count: more })))
     list.children[active]?.scrollIntoView({ block: 'nearest' })
   }
   const show = (all = false) => {
     const q = all ? '' : input.value.trim().toLowerCase()
+    all0 = all
     shown = items.filter((it) => !q || it.value.toLowerCase().includes(q) || (it.detail || '').toLowerCase().includes(q))
+    more = Math.max(0, shown.length - limit)
+    if (more) shown = shown.slice(0, limit)
     // what was typed exactly: nothing left to suggest
     const exact = !all && shown.length === 1 && shown[0].value === input.value.trim()
     if (exact) shown = []
     if (!shown.length && q && !all && (exact || !showEmpty)) return hide()
     // the exact name wins over a longer match that comes first
     const typed = input.value.trim()
-    active = all ? -1 : shown.findIndex((it) => !it.disabled && it.value === typed)
+    active = shown.findIndex((it) => !it.disabled && it.value === typed)
     if (active < 0) active = shown.findIndex((it) => !it.disabled)
     list.hidden = false
     wrap.classList.add('open')
@@ -684,14 +694,14 @@ function combo(input, items, { empty = t('No match: type the host or user@host')
     active = i
     draw()
   }
-  input.addEventListener('input', (e) => e.isTrusted && show())
-  input.addEventListener('focus', () => show(allOnFocus || !input.value.trim()))
+  input.addEventListener('input', (e) => e.isTrusted && ((dismissed = false), show()))
+  input.addEventListener('focus', () => ((dismissed = false), show(allOnFocus || !input.value.trim())))
   input.addEventListener('blur', hide)
   input.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowDown') (e.preventDefault(), list.hidden ? show(true) : move(1))
     else if (e.key === 'ArrowUp') (e.preventDefault(), !list.hidden && move(-1))
     else if (e.key === 'Enter' && !list.hidden && shown[active] && !shown[active].disabled) (e.preventDefault(), pick(shown[active]))
-    else if (e.key === 'Escape' && !list.hidden) (e.preventDefault(), e.stopPropagation(), hide())
+    else if (e.key === 'Escape' && !list.hidden) (e.preventDefault(), e.stopPropagation(), (dismissed = true), hide())
     else if (e.key === 'Tab') hide()
   })
   return wrap
@@ -6878,17 +6888,24 @@ async function checkoutCommit(hash) {
 }
 async function newBranch(start) {
   // Start from a branch, remote branch, tag or commit: pick one from the list or type any ref.
-  const refs = await Promise.resolve(refsForView()).catch(() => null)
-  const cur = state.status?.branch
+  // The dialog opens at once; the list fills in when the refs are read (and stays HEAD only if that fails).
+  // Names are Git's short names: heads/x and tags/x when a branch and a tag share x, so each reads its own commit.
   const starts = [{ value: 'HEAD', detail: t('Current commit') }]
-  for (const b of refs?.local || []) starts.push({ value: b.name, detail: b.current || b.branch === cur ? t('Current branch') : t('Branch') })
-  for (const b of refs?.remote || []) starts.push({ value: b.name, detail: t('Remote branch') })
-  for (const x of refs?.tags || []) if (x.name.startsWith('tags/')) starts.push({ value: x.name, detail: t('Tag') })
+  const fill = (refs) => {
+    if (!refs || starts.length > 1) return
+    const cur = state.status?.branch
+    for (const b of refs.local || []) starts.push({ value: b.name, detail: b.current || b.branch === cur ? t('Current branch') : t('Branch') })
+    for (const b of refs.remote || []) starts.push({ value: b.name, detail: t('Remote branch') })
+    for (const x of refs.tags || []) starts.push({ value: x.name, detail: t('Tag') })
+    starts.refresh?.()
+  }
+  if (refsReady) fill(state.refs)
+  else Promise.resolve(refsForView()).then((r) => r || call('refs')).then(fill, () => {})
   const r = await dialog({
     title: t('New branch'),
     fields: [
       { key: 'name', label: t('Branch name'), placeholder: 'feature/my-change' },
-      { key: 'start', label: t('Start from'), value: start || '', placeholder: 'HEAD', suggestions: starts, combo: { allOnFocus: true, empty: t('No match') } },
+      { key: 'start', label: t('Start from'), value: start || '', placeholder: 'HEAD', suggestions: starts, combo: { allOnFocus: true, empty: t('No match'), limit: 200 } },
       { key: 'checkout', label: t('Switch to it'), type: 'check', value: true }
     ],
     ok: t('Create')

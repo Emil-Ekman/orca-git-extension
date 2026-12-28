@@ -1621,5 +1621,6 @@
   "↑↓ choose · Enter run · Esc close": "↑↓ elegir · Enter ejecutar · Esc cerrar",
   "Commands": "Comandos",
   "Move through the graph": "Moverse por el grafo",
-  "Open the commit": "Abrir el commit"
+  "Open the commit": "Abrir el commit",
+  "{count} more: type to narrow the list": "{count} más: escribe para acotar la lista"
 }
