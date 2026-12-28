@@ -145,10 +145,13 @@ jobs:
               run merge-queue node merge-queue.mjs
               run statusbar node statusbar.mjs
               run github-ratelimit node github-ratelimit.mjs
+              run login-safety node login-safety.mjs
               run pipelines-perf node pipelines-perf.mjs --check
               run tag-many node tag-many.mjs
               run ai-review-local node ai-review-local.mjs
               run ai-agents node ai-agents.mjs
+              run ai-real-claude node ai-real-claude.mjs
+              run program-paths node program-paths.mjs
               run notify node notify.mjs
               run keep-last-list node keep-last-list.mjs
               run md node md.mjs

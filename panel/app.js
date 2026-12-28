@@ -290,6 +290,8 @@ async function request(name, input, timeoutMs = 30000) {
     return JSON.parse(parts.join(''))
   } catch (e) {
     if (/changed or is no longer approved/i.test(e?.message || '')) pluginUpdated()
+    if (typeof e?.message === 'string' && MODEL_REFUSED.test(e.message)) e.modelRefused = true
+    if (typeof e?.message === 'string') e.message = maskLogin(e.message)
     const said = typeof e?.message === 'string' ? workerText(e.message) : null
     if (said != null) {
       e.message = said
@@ -302,15 +304,59 @@ async function request(name, input, timeoutMs = 30000) {
 }
 // The requests that only read (the ones made while a pointer is on its way): any other request is taken to change something
 const AHEAD_KEEPS = new Set([
-  'answer.part', 'ui.language', 'ui.changesDiffInTab', 'ui.pending', 'graph.visible', 'tab.touch', 'tab.verify', 'changes.layout', 'changes.select', 'servers.repos', 'repos.overview',
+  'answer.part', 'ai.models', 'ui.language', 'ui.changesDiffInTab', 'ui.pending', 'graph.visible', 'tab.touch', 'tab.verify', 'changes.layout', 'changes.select', 'servers.repos', 'repos.overview',
   'repo.resolve', 'repo.inside', 'repo.task', 'mr.branch', 'reviews.list', 'reviews.queueState', 'reviews.detail', 'reviews.diff', 'reviews.checkout', 'reviews.moreMerged', 'reviews.members',
   ...['status', 'refs', 'log', 'ciStatus', 'pipelines', 'pipeline', 'pipelineJobs', 'jobLog', 'commitShow', 'commitFileDiff', 'fileImage',
     'fileStatus', 'diff', 'fileText', 'conflictText', 'worktrees', 'stashList', 'reflog', 'configList', 'remotes', 'submodules'].map((op) => `git:${op}`)
 ])
+const httpText = (host) => t('{host} uses http, not https, so the saved Git login would travel unencrypted. Git Control sends it there only after you allow it for this server.', { host })
+const httpLocalText = (host, name) => t('{host} is an http address on the server, and Git Control would send the request from this computer, where {name} is this computer and not the server. The saved Git login is not sent there. Use the server\'s https address for the remote, or open the merge requests in the browser.', { host, name })
+/**
+ * The notice for a server that uses http (the worker's `http` answer or an error's data): in plain words why the
+ * saved Git login is not sent, and one button that allows it for this server. `after` runs once it is allowed.
+ * An http address on an SSH server that means the server itself has no button: it is never sent.
+ */
+function httpNotice(n, after) {
+  if (n.kind === 'http-server-local') return h('div', { class: 'setup-problem http-notice' }, icon('alert', 12), h('span', null, httpLocalText(n.host, String(n.host).replace(/:\d+$/, ''))))
+  return h(
+    'div',
+    { class: 'setup-problem http-notice' },
+    icon('alert', 12),
+    h(
+      'div',
+      { class: 'grow' },
+      h('div', null, httpText(n.host)),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn sm',
+          style: { marginTop: '6px' },
+          onClick: async (e) => {
+            e.currentTarget.disabled = true
+            try {
+              await request('forge.httpAllow', { host: n.host, allow: true })
+              toast(t('The saved Git login is now sent to {host} over http. You can take this back in the MR / PR tab.', { host: n.host }), 'ok', 6000)
+              after?.()
+            } catch (err) {
+              e.currentTarget.disabled = false
+              toast(err.message, 'error')
+            }
+          }
+        },
+        icon('lock', 12),
+        t('Allow http for {host}', { host: n.host })
+      )
+    )
+  )
+}
+/** An error box of a view: its message, with the http notice's button when the error is that one. */
+const errorBox = (e, retry) => h('div', { class: 'empty' }, icon('alert', 28), e?.data?.kind === 'http-login' ? httpNotice(e.data, retry) : h('div', null, e.message))
 /**
  * The worker's own refusals, which answer in English, in the panel's language; null for any other message.
  * The ones that end in a file name are matched by that ending first: the name may hold any text.
  */
+const MODEL_REFUSED = /^The model (\S+) is not available for (.+?) with this account\. Choose "Agent default" under Model, or another model\.(\n[\s\S]*)?$/
 function workerText(m) {
   const ends = {
     ' is a folder now; nothing was discarded': (name) => t('{name} is a folder now; nothing was discarded', { name }),
@@ -320,6 +366,13 @@ function workerText(m) {
   const end = Object.keys(ends).find((e) => m.endsWith(e) && m.length > e.length)
   if (end) return ends[end](m.slice(0, -end.length))
   if (m === 'The original project cannot be reached') return t('The original project cannot be reached')
+  const http = /^(\S+) uses http, not https, so the saved Git login would travel unencrypted\. Git Control sends it there only after you allow it for this server\.$/.exec(m)
+  if (http) return httpText(http[1])
+  const local = /^(\S+) is an http address on the server, and Git Control would send the request from this computer, where (\S+) is this computer and not the server\./.exec(m)
+  if (local) return httpLocalText(local[1], local[2])
+  const refused = MODEL_REFUSED.exec(m)
+  if (refused) return t('The model {model} is not available for {agent} with this account. Choose "Agent default" under Model, or another model.', { model: refused[1], agent: refused[2] }) + (refused[3] || '')
+  if (m.startsWith('A model ID may hold only')) return t('A model ID may hold only letters, digits and . _ - / : @, may not start with -, and has at most 100 characters')
   const why = { 'it is a symbolic link': t('it is a symbolic link'), 'it is not a folder': t('it is not a folder'), 'the repository tracks files in it': t('the repository tracks files in it'), 'Git does not ignore it': t('Git does not ignore it') }
   const folder = /^The tab folder (\.git-control) cannot be used: (.+)$/.exec(m)
   return folder && Object.hasOwn(why, folder[2]) ? t('The tab folder {folder} cannot be used: {why}', { folder: folder[1], why: why[folder[2]] }) : null
@@ -463,7 +516,10 @@ window.addEventListener(
 /* =========================================================================
    feedback: toasts, dialogs, menus
    ========================================================================= */
+/** Any address in a text with its login hidden, as the worker does (maskLogin in worker/main.mjs). */
+const maskLogin = (text) => String(text).replace(/\b([a-z][a-z0-9+.-]{0,31}:\/\/)(?:[^\s/@:]{0,256}:(?!\d{0,5}(?:[/?#\s]|$))[^\s@]{0,256}|[^\s/@]{1,256})@/gi, '$1•••@')
 function toast(msg, kind = 'ok', ms, action) {
+  if (typeof msg === 'string') msg = maskLogin(msg)
   const el = h('div', { class: `toast ${kind}` }, icon(kind === 'error' ? 'alert' : 'check'), h('div', { class: 'grow' }, msg), action && h('button', { class: 'toast-act', onClick: (e) => (e.stopPropagation(), el.remove(), action.run()) }, action.label))
   el.addEventListener('click', () => el.remove())
   $('#toasts').append(el)
@@ -7661,14 +7717,14 @@ async function viewSettings() {
         h(
           'div',
           { class: 'cfg-row' },
-          h('div', { style: { minWidth: 0 } }, h('div', { style: { fontWeight: 600 } }, r.name), h('div', { class: 'cfg-key', style: { wordBreak: 'break-all' } }, r.fetch)),
+          h('div', { style: { minWidth: 0 } }, h('div', { style: { fontWeight: 600 } }, r.name), h('div', { class: 'cfg-key', style: { wordBreak: 'break-all' }, title: r.push && r.push !== r.fetch ? `push: ${maskLogin(r.push)}` : null }, maskLogin(r.fetch))),
           h(
             'div',
             { class: 'row', style: { gap: 0 } },
             /^https?:\/\//.test(r.fetch) || /^git@|^ssh:\/\//.test(r.fetch)
               ? iconBtn('globe', /^https?:/.test(r.fetch) ? t('Switch to SSH') : t('Switch to HTTPS'), async () => {
                   const url = swapProtocol(r.fetch)
-                  if (url && (await confirmBox(t('Use {protocol} for {remote}?', { protocol: /^https?:/.test(url) ? 'HTTPS' : 'SSH', remote: r.name }), url, t('Switch'))))
+                  if (url && (await confirmBox(t('Use {protocol} for {remote}?', { protocol: /^https?:/.test(url) ? 'HTTPS' : 'SSH', remote: r.name }), maskLogin(url), t('Switch'))))
                     run('remoteSetUrl', { name: r.name, url }, { success: t('Remote updated') })
                 })
               : null,
@@ -8485,8 +8541,108 @@ const AI_AGENTS = [
   { id: 'opencode', name: 'OpenCode', available: true },
   { id: 'copilot', name: 'Copilot', available: true }
 ]
+/** An agent in a picker: its name, or that it was not found */
+const agentLabel = (a) => (a.available ? a.name : t('{name} (not found on PATH)', { name: a.name }))
+/** Under an agent picker, when an agent was not found: what to do, and Refresh, which looks again. */
+function agentNote(load) {
+  const el = h('div', { class: 'dim ai-agent-note' })
+  el.style.display = 'none'
+  return {
+    el,
+    load: () => load(false),
+    show(agents) {
+      clear(el)
+      const missing = agents.some((a) => !a.available)
+      el.style.display = missing ? '' : 'none'
+      if (missing)
+        el.append(
+          h('span', null, t('Not found on PATH: install it, or restart Orca if you installed it after Orca started.')),
+          ' ',
+          h('button', { type: 'button', class: 'btn sm', onClick: () => (modelOffers.clear(), load(true)) }, icon('refresh', 12), t('Refresh'))
+        )
+    }
+  }
+}
 /** The worker's agent list, and the agent to start with: the chosen one, or when it is not installed the first that is. */
 const agentChoice = (r, chosen = r.agent) => ({ agents: r.agents, agent: r.agents.some((a) => a.id === chosen && a.available) ? chosen : r.agents.find((a) => a.available)?.id || chosen })
+
+// The worker checks a model ID again (worker/main.mjs MODEL_ID): plain characters only, never read as an option
+const MODEL_ID = /^(?!-)[A-Za-z0-9._\-/:@]{1,100}$/
+const modelOffers = new Map() // agent -> the worker's answer to ai.models, asked once while this page lives
+/**
+ * Model, beside an agent picker: the agent's own default first (no option on its command line), what the worker
+ * offers for that agent, and Other…, where any model ID can be typed. Kept per agent, apart for reviews. A kept
+ * model that the agent's list no longer has stays chosen, marked as not in the list.
+ */
+function modelPicker(review) {
+  const OTHER = '\u0000other'
+  let agent = ''
+  let kept = {}
+  let chosen = ''
+  let offer = null // { models, listed } for this agent, once known
+  const id = 'ai-model-' + (review ? 'r' : 'c') + Math.random().toString(36).slice(2, 8)
+  const sel = h('select', { id, onChange: () => (sel.value === OTHER ? showOther() : choose(sel.value)) })
+  const other = h('input', { type: 'text', class: 'ai-model-other', maxlength: 100, spellcheck: 'false', autocomplete: 'off', 'aria-label': t('Model ID'), placeholder: t('Model ID, e.g. {example}', { example: 'provider/model' }) })
+  const err = h('div', { class: 'ai-error ai-model-error', role: 'alert' })
+  other.style.display = 'none'
+  const fill = () => {
+    clear(sel)
+    const list = offer?.models || []
+    sel.append(h('option', { value: '' }, t('Agent default')))
+    for (const m of list) sel.append(h('option', { value: m.id }, m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id))
+    if (chosen && !list.some((m) => m.id === chosen)) sel.append(h('option', { value: chosen }, offer?.listed ? t('{model} (not in the list)', { model: chosen }) : chosen))
+    sel.append(h('option', { value: OTHER }, t('Other…')))
+    sel.value = chosen
+  }
+  const save = () => request('ai.settings', { agent, model: chosen, ...(review ? { review: true } : {}) }).catch(() => {})
+  const choose = (m) => {
+    chosen = m
+    kept[agent] = m
+    other.style.display = 'none'
+    err.textContent = ''
+    fill()
+    save()
+  }
+  const showOther = () => {
+    other.style.display = ''
+    other.value = chosen
+    other.focus()
+  }
+  const typed = () => {
+    const v = other.value.trim()
+    if (!v) return choose('')
+    if (!MODEL_ID.test(v)) return (err.textContent = t('A model ID may hold only letters, digits and . _ - / : @, may not start with -, and has at most 100 characters'))
+    choose(v)
+  }
+  other.addEventListener('change', typed)
+  other.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') e.preventDefault(), typed(), sel.focus()
+    if (e.key === 'Escape' && other.value.trim() === chosen) e.stopPropagation(), (other.style.display = 'none'), (err.textContent = ''), fill(), sel.focus()
+  })
+  return {
+    el: h('div', { class: 'field grow ai-model' }, h('label', { for: id }, t('Model')), sel, other, err),
+    /** The model to send: '' for the agent's default */
+    value: () => chosen,
+    /** Show the model kept for this agent, and ask once what it offers (it does not hold up the dialog). */
+    setAgent(a, models) {
+      if (models) kept = { ...(review ? models.review : models.commit) }
+      agent = a
+      chosen = kept[a] || ''
+      offer = null
+      other.style.display = 'none'
+      err.textContent = ''
+      fill()
+      if (!modelOffers.has(a)) modelOffers.set(a, request('ai.models', { agent: a }, 20000).catch(() => (modelOffers.delete(a), null)))
+      modelOffers.get(a).then((o) => o && agent === a && ((offer = o), fill()))
+    },
+    useDefault: () => choose('')
+  }
+}
+/** A failed run in an AI dialog: the message, and for a model the agent refused, a button back to the default. */
+const aiError = (e, model) =>
+  e.modelRefused && model.value()
+    ? h('div', { class: 'ai-error-wrap' }, h('span', { class: 'ai-error' }, icon('alert', 12), e.message), h('button', { type: 'button', class: 'btn sm', onClick: () => model.useDefault() }, t('Use the agent default')))
+    : h('span', { class: 'ai-error' }, icon('alert', 12), e.message)
 
 async function aiCommitModal({ staged, total, onUse, onCommit }) {
   closeOverlays()
@@ -8496,18 +8652,24 @@ async function aiCommitModal({ staged, total, onUse, onCommit }) {
   let gen = 0 // bumps on each run so a cancelled run's answer is ignored
   let busy = false
 
-  const agentSel = h('select', { onChange: () => request('ai.settings', { agent: agentSel.value }).catch(() => {}) })
+  const model = modelPicker(false)
+  const agentSel = h('select', { onChange: () => (request('ai.settings', { agent: agentSel.value }).catch(() => {}), model.setAgent(agentSel.value)) })
   const fillAgents = () => {
     clear(agentSel)
-    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, a.available ? a.name : t('{name} (not installed)', { name: a.name })))
+    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, agentLabel(a)))
+    note.show(agents)
   }
+  const note = agentNote((fresh) =>
+    request('ai.settings', fresh ? { fresh: true } : {}, 20000)
+      .then((r) => {
+        ;({ agents, agent } = agentChoice(r))
+        fillAgents()
+        model.setAgent(agentSel.value, r.models)
+      })
+      .catch(() => {})
+  )
   fillAgents()
-  request('ai.settings', {}, 20000)
-    .then((r) => {
-      ;({ agents, agent } = agentChoice(r))
-      fillAgents()
-    })
-    .catch(() => {})
+  note.load()
 
   const scopeSel = h(
     'select',
@@ -8548,7 +8710,7 @@ async function aiCommitModal({ staged, total, onUse, onCommit }) {
     setBusy2(true, t('{name} is reading your changes…', { name }))
     const started = Date.now()
     try {
-      const msg = await request('ai.commitMessage', { repo: state.repo, agent: agentSel.value, instructions: instructions.value, scope: scopeSel.value }, 115000)
+      const msg = await request('ai.commitMessage', { repo: state.repo, agent: agentSel.value, model: model.value(), instructions: instructions.value, scope: scopeSel.value }, 115000)
       if (my !== gen) return
       result.value = msg
       setBusy2(false, t('Generated by {name} in {secs}s. Review and edit before committing.', { name, secs: ((Date.now() - started) / 1000).toFixed(1) }))
@@ -8556,7 +8718,7 @@ async function aiCommitModal({ staged, total, onUse, onCommit }) {
     } catch (e) {
       if (my !== gen) return
       setBusy2(false, '')
-      clear(status).append(h('span', { class: 'ai-error' }, icon('alert', 12), e.message))
+      clear(status).append(aiError(e, model))
     }
   }
   function finish(cb) {
@@ -8584,7 +8746,7 @@ async function aiCommitModal({ staged, total, onUse, onCommit }) {
     'div',
     { class: 'dialog ai-dialog', role: 'dialog', 'aria-label': t('Generate commit message') },
     h('div', { class: 'ai-title' }, h('div', null, h('h3', null, t('Generate commit message')), h('p', null, t('An AI agent reads your diff and drafts a message. Nothing is committed until you choose.')))),
-    h('div', { class: 'ai-row' }, h('div', { class: 'field grow' }, h('label', null, t('Agent')), agentSel), h('div', { class: 'field grow' }, h('label', null, t('Changes')), scopeSel)),
+    h('div', { class: 'ai-row' }, h('div', { class: 'field grow' }, h('label', null, t('Agent')), agentSel, note.el), model.el, h('div', { class: 'field grow' }, h('label', null, t('Changes')), scopeSel)),
     h('div', { class: 'field' }, h('label', null, t('Instructions')), instructions),
     h('div', { class: 'field' }, h('div', { class: 'ai-msg-head' }, h('label', null, t('Message')), genBtn), aiWrap(result)),
     status,
@@ -8638,15 +8800,20 @@ async function localReviewModal({ source, target, staged = false, onNext } = {})
   let gen = 0
   let busy = false
   const what = staged ? t('staged changes') : `${source || state.status?.branch || t('this branch')} → ${target}`
-  const agentSel = h('select', { onChange: () => request('ai.settings', { agent: agentSel.value, review: true }).catch(() => {}) })
+  const model = modelPicker(true)
+  const agentSel = h('select', { onChange: () => (request('ai.settings', { agent: agentSel.value, review: true }).catch(() => {}), model.setAgent(agentSel.value)) })
   const fillAgents = () => {
     clear(agentSel)
-    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, a.available ? a.name : t('{name} (not installed)', { name: a.name })))
+    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, agentLabel(a)))
+    note.show(agents)
   }
+  const note = agentNote((fresh) =>
+    request('ai.settings', fresh ? { fresh: true } : {}, 20000)
+      .then((r) => (({ agents, agent } = agentChoice(r, r.reviewAgent)), fillAgents(), model.setAgent(agentSel.value, r.models)))
+      .catch(() => {})
+  )
   fillAgents()
-  request('ai.settings', {}, 20000)
-    .then((r) => (({ agents, agent } = agentChoice(r, r.reviewAgent)), fillAgents()))
-    .catch(() => {})
+  note.load()
   const instructions = h('textarea', { rows: 2, placeholder: t('Optional, e.g. "Write in Thai", "Focus on security", "We use React Query"') })
   instructions.value = prefs.instructions || ''
   const out = h('div', { class: 'local-review-out' }, h('div', { class: 'dim local-review-empty' }, icon('sparkle', 14), t('The review of {what} appears here. Nothing is posted anywhere.', { what })))
@@ -8683,7 +8850,7 @@ async function localReviewModal({ source, target, staged = false, onNext } = {})
     out.classList.add('generating')
     const started = Date.now()
     try {
-      const r = await request('ai.reviewLocal', { repo: state.repo, source, target, staged, agent: agentSel.value, instructions: instructions.value }, 178000)
+      const r = await request('ai.reviewLocal', { repo: state.repo, source, target, staged, agent: agentSel.value, model: model.value(), instructions: instructions.value }, 178000)
       if (my !== gen) return
       has = true
       clear(out).append(reviewBody(r.review))
@@ -8694,7 +8861,7 @@ async function localReviewModal({ source, target, staged = false, onNext } = {})
     } catch (e) {
       if (my !== gen) return
       sync(false, '')
-      clear(status).append(h('span', { class: 'ai-error' }, icon('alert', 12), e.message))
+      clear(status).append(aiError(e, model))
     } finally {
       out.classList.remove('generating')
     }
@@ -8710,7 +8877,7 @@ async function localReviewModal({ source, target, staged = false, onNext } = {})
     'div',
     { class: 'dialog ai-dialog local-review-dialog', role: 'dialog' },
     h('div', { class: 'ai-title' }, h('span', { class: 'ai-badge' }, icon('sparkle', 14)), h('div', null, h('h3', null, staged ? t('Review your changes with AI') : t('Review with AI before the merge request')), h('p', null, staged ? t('Before you commit: the staged changes, or every change when nothing is staged') : t('{source} → {target}: the changes the merge request will show', { source: source || state.status?.branch, target })))),
-    h('div', { class: 'ai-row' }, h('div', { class: 'field grow' }, h('label', null, t('Agent')), agentSel)),
+    h('div', { class: 'ai-row' }, h('div', { class: 'field grow' }, h('label', null, t('Agent')), agentSel, note.el), model.el),
     h('div', { class: 'field' }, h('label', null, t('Instructions')), instructions),
     h('div', { class: 'field' }, h('div', { class: 'ai-msg-head' }, h('label', { class: 'row' }, t('Review'), verdictEl), genBtn), out),
     status,
@@ -8930,6 +9097,7 @@ async function mergeRequestDialog(target, source, swapped, { fromButton = false 
     createBtn.title = can ? t('Push and create the {noun} on {service} right here', { noun, service }) : t('Needs {cli}, set up once', { cli: info.tools.cli })
     linkBtn.disabled = createBtn.disabled = !hasPair()
     clear(note)
+    if (!can && info.tools.http) note.append(httpNotice(info.tools.http, () => ((info.tools.via = 'git'), delete info.tools.http, drawButtons())))
     if (can)
       note.append(
         icon('check', 13),
@@ -9446,6 +9614,7 @@ async function viewReviews() {
         { class: 'card setup-card' },
         h('div', { class: 'row' }, icon('globe', 14), h('strong', null, t('Connect {host}', { host: p.host }))),
         p.problem && h('div', { class: 'setup-problem' }, icon('alert', 12), h('span', null, p.problem)),
+        p.http && httpNotice(p.http, () => loadReviews(true).then(() => renderView({ force: true }), (e) => toast(e.message, 'error'))),
         h('div', { class: 'dim' }, p.provider === 'bitbucket' ? (p.problem ? t('Git keeps a login for {host} that cannot read pull requests (often Git Credential Manager\'s Bitbucket sign-in). Create a Bitbucket API token (repositories and pull requests), then replace the saved login with your Bitbucket user name and the token.', { host: p.host }) : t('See and approve its pull requests here, with the login Git keeps for {host}: create a Bitbucket API token (repositories and pull requests), then save your Bitbucket user name and the token in Git once.', { host: p.host })) : p.provider === 'github' ? t('See and approve its pull requests here. Needs {cli}, set up once.', { cli: p.cli }) : t('See and approve its merge requests here. Needs {cli}, set up once.', { cli: p.cli })),
         h(
           'div',
@@ -9460,6 +9629,21 @@ async function viewReviews() {
       )
     )
   }
+  // a server the saved login goes to over http because the person allowed it: said, with the way to stop it
+  for (const p of data.providers.filter((x) => x.httpAllowed))
+    root.append(
+      h(
+        'div',
+        { class: 'banner http-allowed' },
+        h(
+          'div',
+          { class: 'row' },
+          icon('lock', 14),
+          h('span', { class: 'grow' }, t('{host} uses http: your saved Git login goes there unencrypted, as you allowed.', { host: p.host })),
+          h('button', { class: 'btn sm', onClick: async (e) => ((e.currentTarget.disabled = true), await request('forge.httpAllow', { host: p.host, allow: false }).catch((err) => toast(err.message, 'error')), await loadReviews(true).catch(() => {}), renderView({ force: true })) }, t('Stop sending it'))
+        )
+      )
+    )
   for (const e of data.errors || []) root.append(h('div', { class: 'banner' }, h('div', { class: 'row' }, icon('alert'), h('span', null, e))))
 
   const whoFn = { me: (it) => forMe(it) || mergedStillRunning(it), can: (it) => it.canMerge === true && isOpenMr(it), mine: (it) => isMine(it), all: () => true }[who] || (() => true)
@@ -9979,15 +10163,20 @@ async function aiReviewModal(it) {
   let busy = false
   let verdict = 'comment'
 
-  const agentSel = h('select', { onChange: () => request('ai.settings', { agent: agentSel.value, review: true }).catch(() => {}) })
+  const model = modelPicker(true)
+  const agentSel = h('select', { onChange: () => (request('ai.settings', { agent: agentSel.value, review: true }).catch(() => {}), model.setAgent(agentSel.value)) })
   const fillAgents = () => {
     clear(agentSel)
-    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, a.available ? a.name : t('{name} (not installed)', { name: a.name })))
+    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, agentLabel(a)))
+    note.show(agents)
   }
+  const note = agentNote((fresh) =>
+    request('ai.settings', fresh ? { fresh: true } : {}, 20000)
+      .then((r) => (({ agents, agent } = agentChoice(r, r.reviewAgent)), fillAgents(), model.setAgent(agentSel.value, r.models)))
+      .catch(() => {})
+  )
   fillAgents()
-  request('ai.settings', {}, 20000)
-    .then((r) => (({ agents, agent } = agentChoice(r, r.reviewAgent)), fillAgents()))
-    .catch(() => {})
+  note.load()
   const instructions = h('textarea', { rows: 2, placeholder: t('Optional, e.g. "Write in Thai", "Focus on security", "We use React Query"') })
   instructions.value = prefs.instructions || ''
   const result = h('textarea', { class: 'ai-result', rows: 12, placeholder: t('The review appears here. Edit it before posting.') })
@@ -10030,7 +10219,7 @@ async function aiReviewModal(it) {
     sync(true, t('{name} is reading the {noun}…', { name, noun }))
     const started = Date.now()
     try {
-      const r = await request('ai.review', { ...it, ci: undefined, agent: agentSel.value, instructions: instructions.value }, 118000)
+      const r = await request('ai.review', { ...it, ci: undefined, agent: agentSel.value, model: model.value(), instructions: instructions.value }, 118000)
       if (my !== gen) return
       result.value = r.review
       verdict = r.verdict
@@ -10038,7 +10227,7 @@ async function aiReviewModal(it) {
     } catch (e) {
       if (my !== gen) return
       sync(false, '')
-      clear(status).append(h('span', { class: 'ai-error' }, icon('alert', 12), e.message))
+      clear(status).append(aiError(e, model))
     }
   }
   async function post(action) {
@@ -10062,7 +10251,7 @@ async function aiReviewModal(it) {
     'div',
     { class: 'dialog ai-dialog ai-review-dialog', role: 'dialog' },
     h('div', { class: 'ai-title' }, h('div', null, h('h3', null, t('AI review')), h('p', null, `${it.repo} ${it.provider === 'gitlab' ? '!' : '#'}${it.number} · ${it.title}`))),
-    h('div', { class: 'ai-row' }, h('div', { class: 'field grow' }, h('label', null, t('Agent')), agentSel)),
+    h('div', { class: 'ai-row' }, h('div', { class: 'field grow' }, h('label', null, t('Agent')), agentSel, note.el), model.el),
     h('div', { class: 'field' }, h('label', null, t('Instructions')), instructions),
     h('div', { class: 'field' }, h('div', { class: 'ai-msg-head' }, h('label', { class: 'row' }, t('Review'), verdictEl), genBtn), aiWrap(result)),
     status,
@@ -10995,7 +11184,7 @@ function refreshPipes(repo) {
       }
     } catch (e) {
       // no list yet: the tab says why; a list already shown stays, with a toast
-      if (!pipesCache.get(repo)?.data) pipesCache.set(repo, { at: Date.now(), error: e.message })
+      if (!pipesCache.get(repo)?.data) pipesCache.set(repo, { at: Date.now(), error: e.message, http: e?.data?.kind === 'http-login' ? e.data : null })
       else {
         pipesCache.set(repo, { ...pipesCache.get(repo), at: Date.now(), tried: Date.now() }) // not asked again at once
         if (state.tab === 'pipelines' && state.repo === repo) toast(e.message, 'error') // not for a repo left behind
@@ -11017,7 +11206,7 @@ async function viewPipelinesTab() {
   if (!pipesLoading && !c?.error && (!c || (!c.full && Date.now() - (c.tried || 0) > 4000) || Date.now() - c.at > 4000)) refreshPipes(repo)
   if (!c?.data) {
     if (c?.error && !pipesLoading) {
-      root.append(h('div', { class: 'empty' }, icon('pipeline', 28), h('div', null, c.error), h('div', { class: 'dim' }, t('Pipelines show for repositories on GitHub, GitLab or Bitbucket that your Git login can reach.')), h('button', { class: 'btn sm', style: { marginTop: '10px' }, onClick: () => (pipesCache.delete(repo), renderView({ force: true })) }, icon('refresh', 12), t('Try again'))))
+      root.append(h('div', { class: 'empty' }, icon('pipeline', 28), c.http ? httpNotice(c.http, () => (pipesCache.delete(repo), renderView({ force: true }))) : h('div', null, c.error), !c.http && h('div', { class: 'dim' }, t('Pipelines show for repositories on GitHub, GitLab or Bitbucket that your Git login can reach.')), h('button', { class: 'btn sm', style: { marginTop: '10px' }, onClick: () => (pipesCache.delete(repo), renderView({ force: true })) }, icon('refresh', 12), t('Try again'))))
       return root
     }
     root.append(h('div', { class: 'skeleton-list' }, ...Array.from({ length: 6 }, () => h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })))))
@@ -11165,7 +11354,7 @@ async function openPipelines({ branch, sha, openId, jobId, project, run, runProj
     } catch (e) {
       if (seq !== showSeq) return
       showSeq++
-      return append(clear(body), [h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message))])
+      return append(clear(body), [errorBox(e, () => showList())])
     }
     if (!alive() || seq !== showSeq) return
     listBranch = data.branch || null
@@ -11179,7 +11368,7 @@ async function openPipelines({ branch, sha, openId, jobId, project, run, runProj
       } catch (e) {
         if (!alive() || seq !== showSeq) return
         if (sheet.base && e.message === 'not found') return notLoaded('pipeline')
-        if (sheet.base) return append(clear(body), [h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message))])
+        if (sheet.base) return append(clear(body), [errorBox(e, () => showList())])
       }
       if (!alive() || seq !== showSeq) return
       if (one?.item) return showPipeline(one.item, { ...data, caps: one.caps || data.caps, project: one.project || data.project }, jobsAsked)
@@ -11235,7 +11424,7 @@ async function openPipelines({ branch, sha, openId, jobId, project, run, runProj
       pipeJobsLast.delete(key)
       // the tab's own run, gone since the list was read: not loaded, as for an unknown run
       if (sheet.base && !shown && e.message === 'not found') return notLoaded('pipeline')
-      return append(clear(body), [h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message))])
+      return append(clear(body), [errorBox(e, () => showList())])
     }
     if (!alive() || seq !== showSeq) return
     pipeJobsLast.set(key, jobs)
