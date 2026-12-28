@@ -2320,8 +2320,10 @@ export const isLoopback = (name) => /^(localhost|[\w.-]+\.localhost|127(\.\d{1,3
  * machine of the server's network as this computer resolves it). The server's own login is never read for http at
  * all (gitCredential): only this computer's, under the same allowance as a local repository.
  */
+/** Whether requests for this remote go over http: Bitbucket Cloud's and github.com's APIs are https whatever the remote says (apiBase). */
+const overHttp = (where) => where.protocol === 'http' && where.kind !== 'bitbucket' && !(where.kind === 'github' && where.hostname === 'github.com')
 export async function httpBlock(where) {
-  if (where.protocol !== 'http') return null
+  if (!overHttp(where)) return null
   const host = where.host
   if (isLoopback(where.hostname)) {
     if (!currentHost()) return null
@@ -4691,7 +4693,7 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
       // http: the notice and its Allow button (no gh / glab, and Git has a login it may not send yet);
       // httpAllowed: sent over http because the person allowed it, with the way to take that back
       const http = !cliIn && !login ? await httpNotice(h, repo) : null
-      const httpAllowed = login && h.protocol === 'http' && !isLoopback(h.hostname)
+      const httpAllowed = login && overHttp(h) && !isLoopback(h.hostname)
       return { provider: h.kind, host: h.host, cli: setupName(h.kind), installed: cli ? inst : true, signedIn: cliIn || login, via: cliIn ? cli : login ? 'git' : null, canInstall: cli ? await install : false, ...(http ? { http } : {}), ...(httpAllowed ? { httpAllowed: true } : {}), _h: h }
     })
   )).filter((p, _, all) => !(p._h.implied && !p.signedIn && all.length > 1)) // no "Connect github.com" for someone whose repositories are all elsewhere (Bitbucket, GitLab)

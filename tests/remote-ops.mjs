@@ -657,7 +657,8 @@ try {
     fs.writeFileSync(victim, 'keep\n')
     for (const f of ['Git.control', '.gitignore']) fs.rmSync(path.join(dir, f), { force: true }), fs.symlinkSync(victim, path.join(dir, f))
     const tabErr = await handlers['tab.open']({ repo: r }).then(() => null, (e) => e)
-    ok(tabErr && fs.readFileSync(victim, 'utf8') === 'keep\n', `Git.control symlink not written through (${where})`, tabErr?.message)
+    // a link is not a tab file Git Control made: left as it is, and the tab opens from .git-control/ instead
+    ok(fs.readFileSync(victim, 'utf8') === 'keep\n' && fs.lstatSync(path.join(dir, 'Git.control')).isSymbolicLink() && (tabErr || fs.existsSync(path.join(dir, '.git-control', 'Git.control'))), `Git.control symlink not written through (${where})`, tabErr?.message)
     const ignErr = await op('ignore', { pattern: '*.log' }, r).then(() => null, (e) => e)
     ok(ignErr && /symbolic link/.test(ignErr.message) && fs.readFileSync(victim, 'utf8') === 'keep\n', `.gitignore symlink not written through (${where})`, ignErr?.message)
     for (const f of ['Git.control', '.gitignore']) fs.rmSync(path.join(dir, f), { force: true })

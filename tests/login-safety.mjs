@@ -186,6 +186,7 @@ try {
     ok((await block('git.lan', 'git.lan'))?.kind === 'http-login', 'SSH server, another http name: not sent until allowed')
     ok((await hosts.onHost('srv', () => mod.httpBlock({ protocol: 'https', hostname: 'localhost', host: 'localhost', kind: 'gitlab' }))) === null, 'SSH server, https: not affected')
     ok((await mod.httpBlock({ protocol: 'http', hostname: 'localhost', host: 'localhost:3000', kind: 'gitlab' })) === null, 'this computer, http loopback: allowed')
+    ok((await mod.httpBlock({ protocol: 'http', hostname: 'bitbucket.org', host: 'bitbucket.org', kind: 'bitbucket' })) === null && (await mod.httpBlock({ protocol: 'http', hostname: 'github.com', host: 'github.com', kind: 'github' })) === null, 'Bitbucket Cloud and github.com: their APIs are https whatever the remote says')
   }
 
   // ---------- 3. the tab file ----------
