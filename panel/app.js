@@ -37,54 +37,9 @@ const clear = (el) => {
   return el
 }
 
-/* =========================================================================
-   i18n: the t function looks the English text up in the chosen language and falls back to English.
-   The English text is the key, so the code stays readable. Translations live in panel/locales/<lang>.json;
-   tools/build.mjs inlines them here (LOCALES) and tools/i18n.mjs checks every language has every key.
-   ========================================================================= */
-const LOCALES = /*@locales*/ {} /*@end*/
-const LANGS = [
-  ['en', 'English'],
-  ['zh-CN', '简体中文'],
-  ['ja', '日本語'],
-  ['ko', '한국어'],
-  ['es', 'Español'],
-  ['th', 'ไทย']
-]
-const LANG_KEY = 'gitx.lang'
-const pickLang = (v) => (LOCALES[v] || v === 'en' ? v : 'en')
-// The worker keeps the choice; the last value is kept here so the first paint is already in that language.
-let LANG = 'en'
-try {
-  LANG = pickLang(localStorage.getItem(LANG_KEY) || 'en')
-} catch {}
-const DICT = LOCALES[LANG] || {}
+const LANG = 'en'
 function t(s, vars) {
-  let out = DICT[s] || s
-  if (vars) out = out.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m))
-  return out
-}
-// The language button at the top right: a globe and the language's code. The choice belongs to Git Control
-// (the plugin's own storage, and kept here for the next start), not to Orca's settings.
-function langPicker() {
-  const code = LANG === 'zh-CN' ? '中' : LANG.toUpperCase()
-  const pick = (v) => request('ui.language', { lang: v }, 10000).then(() => applyLang(v), () => applyLang(v))
-  // the app's own menu (like every other one), the current language ticked, its English name beside it
-  const NAMES = { en: 'English', 'zh-CN': 'Simplified Chinese', ja: 'Japanese', ko: 'Korean', es: 'Spanish', th: 'Thai' }
-  const open = (e) =>
-    menu(e.currentTarget, [
-      { header: t('Language') },
-      ...LANGS.map(([v, l]) => ({ label: l, hint: v === 'en' ? '' : NAMES[v], icon: v === LANG ? 'check' : 'globe', cls: v === LANG ? 'lang-on' : '', onClick: () => v !== LANG && pick(v) }))
-    ])
-  return h('button', { class: 'icon-btn lang-pick', title: t('Language'), 'aria-label': t('Language'), 'aria-haspopup': 'menu', onClick: open }, icon('globe', 14), h('span', { class: 'lang-code' }, code), icon('down', 11))
-}
-// Applies a language picked with the globe (or in another Git Control window): strings are built once, so reload.
-function applyLang(v) {
-  const next = pickLang(v || 'en')
-  try {
-    localStorage.setItem(LANG_KEY, next)
-  } catch {}
-  if (next !== LANG) location.reload()
+  return vars ? s.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m)) : s
 }
 
 const ICONS = {
@@ -304,7 +259,7 @@ async function request(name, input, timeoutMs = 30000) {
 }
 // The requests that only read (the ones made while a pointer is on its way): any other request is taken to change something
 const AHEAD_KEEPS = new Set([
-  'answer.part', 'ai.models', 'ui.language', 'ui.changesDiffInTab', 'ui.pending', 'graph.visible', 'tab.touch', 'tab.verify', 'changes.layout', 'changes.select', 'servers.repos', 'repos.overview',
+  'answer.part', 'ai.models', 'ui.changesDiffInTab', 'ui.pending', 'graph.visible', 'tab.touch', 'tab.verify', 'changes.layout', 'changes.select', 'servers.repos', 'repos.overview',
   'repo.resolve', 'repo.inside', 'repo.task', 'mr.branch', 'reviews.list', 'reviews.queueState', 'reviews.detail', 'reviews.diff', 'reviews.checkout', 'reviews.moreMerged', 'reviews.members',
   ...['status', 'unpushed', 'refs', 'log', 'ciStatus', 'pipelines', 'pipeline', 'pipelineJobs', 'jobLog', 'commitShow', 'commitFileDiff', 'fileImage',
     'fileStatus', 'diff', 'fileText', 'conflictText', 'worktrees', 'stashList', 'reflog', 'configList', 'remotes', 'submodules'].map((op) => `git:${op}`)
@@ -353,7 +308,7 @@ function httpNotice(n, after) {
 /** An error box of a view: its message, with the http notice's button when the error is that one. */
 const errorBox = (e, retry) => h('div', { class: 'empty' }, icon('alert', 28), e?.data?.kind === 'http-login' ? httpNotice(e.data, retry) : h('div', null, e.message))
 /**
- * The worker's own refusals, which answer in English, in the panel's language; null for any other message.
+ * The worker's own refusals, in the panel's words; null for any other message.
  * The ones that end in a file name are matched by that ending first: the name may hold any text.
  */
 const MODEL_REFUSED = /^The model (\S+) is not available for (.+?) with this account\. Choose "Agent default" under Model, or another model\.(\n[\s\S]*)?$/
@@ -2024,7 +1979,7 @@ async function viewRepos() {
     body.append(
       data.roots?.length
         ? h('div', { class: 'rov-foot dim', title: data.roots.join('\n') }, icon('folder', 12), t('Also listing the repos inside {folders}', { folders: data.roots.map(shortPath).join('; ') }), ' · ', h('button', { class: 'linkish', onClick: () => scanFolders() }, t('Change')))
-        : h('div', { class: 'rov-foot dim' }, data.servers ? t('Lists the repositories opened in Orca and the ones on your servers. ') : t('Lists the repositories opened in Orca. '), h('button', { class: 'linkish', onClick: () => scanFolders() }, t('Scan a folder')), t(' to add the repos inside it too.')) // i18n: "[Scan a folder] to add the repos inside it too."
+        : h('div', { class: 'rov-foot dim' }, data.servers ? t('Lists the repositories opened in Orca and the ones on your servers. ') : t('Lists the repositories opened in Orca. '), h('button', { class: 'linkish', onClick: () => scanFolders() }, t('Scan a folder')), t(' to add the repos inside it too.'))
     )
     drawList()
   }
@@ -2554,8 +2509,7 @@ function renderHeader() {
     phoneLbl(iconBtn('undo', t('Undo the last action (commit, reset, merge, rebase…)'), undoLast, { disabled: dis }), t('Undo')),
     IN_TAB && phoneLbl(iconBtn('search', t('Commands ({key})', { key: MOD + '.' }), () => commandPalette(), { disabled: dis }), t('Actions')),
     phoneLbl(iconBtn('settings', t('Git settings (identity, HTTPS, remotes)'), () => setTab('settings'), { disabled: !state.repo }), t('Settings')),
-    !IN_TAB && iconBtn('expand', t('Open Git Control in a full tab'), openTab, { disabled: dis }),
-    langPicker()
+    !IN_TAB && iconBtn('expand', t('Open Git Control in a full tab'), openTab, { disabled: dis })
   ])
   const ops = { [t('Fetch all (prune)')]: 'fetch', [t('Pull')]: 'pull', [t('Push')]: 'push', [t('Stash changes')]: 'stash', [t('Refresh')]: 'refresh', [t('Undo the last action (commit, reset, merge, rebase…)')]: 'undo' }
   for (const b of tb.querySelectorAll('button')) if (ops[b.title]) b.dataset.op = ops[b.title]
@@ -7723,7 +7677,7 @@ async function identityProfiles(globalP, localP) {
       { class: 'idp-now dim' },
       state.repo
         ? cur.local.name || cur.local.email
-          ? [t('This repository commits as '), h('b', null, `${cur.local.name} <${cur.local.email}>`), t(' (its own setting). '), h('button', { class: 'link-btn', onClick: useGlobalHere }, t('Use the global identity instead'))] // i18n: sentence split around the identity
+          ? [t('This repository commits as '), h('b', null, `${cur.local.name} <${cur.local.email}>`), t(' (its own setting). '), h('button', { class: 'link-btn', onClick: useGlobalHere }, t('Use the global identity instead'))]
           : [t('This repository uses the global identity '), h('b', null, cur.global.name ? `${cur.global.name} <${cur.global.email}>` : t('(not set)')), t('.')]
         : [t('Global identity: '), h('b', null, cur.global.name ? `${cur.global.name} <${cur.global.email}>` : t('(not set)'))]
     ),
@@ -13332,9 +13286,6 @@ document.addEventListener('keydown', (e) => {
     else manualRefresh()
   }
 })
-
-// Pick up the language setting; a change since the last start reloads once in the new language.
-if (hasOrca) request('ui.language', {}, 10000).then((r) => r?.lang && applyLang(r.lang)).catch(() => {})
 
 fullTab(() => {
   initialLoadPending = true

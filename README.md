@@ -286,28 +286,6 @@ if your own Codex settings turn on web search (`web_search = "live"`), Codex can
 starts only with its tools off, and a version too old for that is asked to update. Resolve with AI opens the agent in a terminal of its own,
 with its usual permissions.
 
-## Languages
-
-Git Control speaks English, 简体中文 (Simplified Chinese), 日本語 (Japanese), 한국어 (Korean), Español (Spanish) and ไทย (Thai).
-English is the default; pick another with the globe button at the top right of Git Control. It is remembered.
-Words people type as Git commands (commit, push, rebase, stash…) stay in English where developers in that language
-usually say them in English (Thai, Spanish), and follow the VS Code language pack where they are translated (Chinese, Japanese).
-Korean writes them in Hangul the way Korean developers say them (커밋, 푸시, 브랜치, 리베이스), with merge as 병합.
-
-### Add or improve a translation
-
-Each language is one file, `panel/locales/<language>.json`, mapping the English text to the translation:
-
-```json
-{ "Push {n} commits to {remote}": "推送 {n} 个提交到 {remote}" }
-```
-
-- Keep every `{placeholder}` and any leading/trailing space as it is.
-- An empty value shows the English, so a partial translation is fine.
-- New language: copy `zh-CN.json`, clear the values, translate, and add it to `LANGS` in `panel/app.js`.
-- `node tools/i18n.mjs` shows what each language is missing; `--sync` adds new keys after the code changes;
-  `--check` fails on missing keys or wrong placeholders. Then `node tools/build.mjs`.
-
 ## Privacy
 
 Git Control runs `git`, and `gh` / `glab` / `az` when present, on your machine (and `git` on your SSH hosts,

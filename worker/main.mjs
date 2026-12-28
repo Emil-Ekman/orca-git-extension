@@ -7348,12 +7348,6 @@ Click to open Git Control`
     if (fresh) modelLists.delete(agent)
     return agentModels(agent)
   })
-  // The panel's language, chosen in Git Control itself (the globe at the top right) and kept in the plugin's own storage
-  orca.panels.handle('ui.language', async (input) => {
-    const lang = input?.lang
-    if (typeof lang === 'string' && /^[a-zA-Z-]{2,10}$/.test(lang)) await storageSet('ui.lang', lang).catch(() => {})
-    return { lang: (await storageGet('ui.lang')) || null }
-  })
   orca.panels.handle('ai.settings', async (input) => {
     const agent = input?.agent
     if (input?.fresh) forgetAgents()

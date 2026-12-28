@@ -279,7 +279,7 @@ try {
     ok((await page.$$('.sheet .sheet-close')).length === 0, 'the base view has no close button')
     await page.screenshot({ path: path.join(SHOTS, 'commit-tab.png') })
     await sleep(10_000)
-    const ALLOWED = new Set(['ui.language', 'tab.verify', 'tab.touch', 'git:commitShow'])
+    const ALLOWED = new Set(['tab.verify', 'tab.touch', 'git:commitShow'])
     const extra = log.filter((n) => !ALLOWED.has(n))
     ok(!extra.length, 'over 10 s the tab sends only its own view requests (R12-S1, R12-S2)', extra.join(', '))
     ok(['graph.visible', 'ui.pending', 'git:status', 'git:refs', 'reviews.list', 'mr.branch', 'git:ciStatus'].every((n) => !log.includes(n)), 'no full-tab request is sent', log.join(', '))
@@ -346,7 +346,7 @@ try {
       const forged = await openPage({ doc, sign: false })
       const forgedText = await until(() => text(forged.page).then((t) => t.includes('could not be loaded') && t), 'not-loaded for ' + what).catch(() => text(forged.page))
       await sleep(500)
-      const asked = forged.log.filter((n) => !['ui.language', 'tab.verify'].includes(n))
+      const asked = forged.log.filter((n) => n !== 'tab.verify')
       ok(forgedText.includes('This tab could not be loaded') && !forgedText.includes('Change a and add b') && !asked.length, what + ' opens no view and asks nothing', forgedText.slice(0, 80) + ' | ' + asked.join(', '))
       await forged.page.close()
     }
@@ -1161,33 +1161,30 @@ try {
     const afterDiff = await offs(slowDiff.page)
     ok(duringDiff.every((d) => d === true) && afterDiff.every((d) => d === false), 'file actions stay off while the diff is read and come on with the change', JSON.stringify([duringDiff, afterDiff]))
     await slowDiff.page.close()
-    // the worker's discard refusal is shown in the panel's language, whatever the name holds
-    const ESD = JSON.parse(readFileSync(path.join(PLUGIN, 'panel', 'locales', 'es.json'), 'utf8'))
-    await dsc.page.evaluate(() => localStorage.setItem('gitx.lang', 'es'))
+    // the worker's discard refusal is shown whatever the name holds
     await dsc.page.close()
     write('a.txt', 'one\nTWO\nthree\nrefuse me\n')
     const odd = 'odd\nname'
-    const esd = await openPage({ doc: tabDoc({ kind: 'worktree', file: 'a.txt' }), stubs: { 'git:discard': () => { throw new Error(`${odd} is a folder now; nothing was discarded`) } } })
-    await until(() => esd.page.$(`.sheet .sheet-head [aria-label="${ESD['Discard file']}"]:not([disabled])`), 'Spanish discard tab', 6000)
-    await esd.page.evaluate((n) => document.querySelector(`.sheet .sheet-head [aria-label="${n}"]`)?.click(), ESD['Discard file'])
-    await until(() => esd.page.evaluate((n) => { const b = [...document.querySelectorAll('.overlay button')].find((x) => x.textContent.trim() === n); b?.click(); return !!b }, ESD['Discard']), 'Spanish discard confirm', 4000)
-    const esdToast = () => esd.page.evaluate(() => document.querySelector('#toasts')?.textContent || '')
-    const wantD = ESD['{name} is a folder now; nothing was discarded'].replace('{name}', odd.replace('\n', ''))
-    await until(() => esdToast().then((t) => t.replace(/\n/g, '').includes(wantD)), 'Spanish discard refusal', 4000)
-    ok((await esdToast()).replace(/\n/g, '').includes(wantD), 'a discard refusal for a name with a line break is shown in the panel language', (await esdToast()).slice(0, 140))
+    const refused = await openPage({ doc: tabDoc({ kind: 'worktree', file: 'a.txt' }), stubs: { 'git:discard': () => { throw new Error(`${odd} is a folder now; nothing was discarded`) } } })
+    await until(() => refused.page.$(`.sheet .sheet-head [aria-label="Discard file"]:not([disabled])`), 'refused discard tab', 6000)
+    await refused.page.evaluate((n) => document.querySelector(`.sheet .sheet-head [aria-label="${n}"]`)?.click(), 'Discard file')
+    await until(() => refused.page.evaluate((n) => { const b = [...document.querySelectorAll('.overlay button')].find((x) => x.textContent.trim() === n); b?.click(); return !!b }, 'Discard'), 'refused discard confirm', 4000)
+    const refusedToast = () => refused.page.evaluate(() => document.querySelector('#toasts')?.textContent || '')
+    const wantD = `${odd.replace('\n', '')} is a folder now; nothing was discarded`
+    await until(() => refusedToast().then((t) => t.replace(/\n/g, '').includes(wantD)), 'discard refusal', 4000)
+    ok((await refusedToast()).replace(/\n/g, '').includes(wantD), 'a discard refusal for a name with a line break is shown', (await refusedToast()).slice(0, 140))
     // names that look like other messages still get the folder refusal, not a conflict note or a tab-folder one
     for (const crafted of ['could not apply.txt', 'The tab folder x cannot be used: notes']) {
-      esd.stub.set('git:discard', () => { throw new Error(`${crafted} is a folder now; nothing was discarded`) })
-      await esd.page.evaluate(() => document.querySelectorAll('#toasts > *').forEach((x) => x.remove()))
-      await esd.page.evaluate((n) => document.querySelector(`.sheet .sheet-head [aria-label="${n}"]`)?.click(), ESD['Discard file'])
-      await until(() => esd.page.evaluate((n) => { const b = [...document.querySelectorAll('.overlay button')].find((x) => x.textContent.trim() === n); b?.click(); return !!b }, ESD['Discard']), 'crafted discard confirm', 4000)
-      const wantC = ESD['{name} is a folder now; nothing was discarded'].replace('{name}', crafted)
-      await until(() => esdToast().then((t) => t.includes(wantC)), 'crafted refusal', 4000)
-      ok((await esdToast()).includes(wantC), `a file named ${JSON.stringify(crafted)} still gets the folder refusal`, (await esdToast()).slice(0, 160))
+      refused.stub.set('git:discard', () => { throw new Error(`${crafted} is a folder now; nothing was discarded`) })
+      await refused.page.evaluate(() => document.querySelectorAll('#toasts > *').forEach((x) => x.remove()))
+      await refused.page.evaluate((n) => document.querySelector(`.sheet .sheet-head [aria-label="${n}"]`)?.click(), 'Discard file')
+      await until(() => refused.page.evaluate((n) => { const b = [...document.querySelectorAll('.overlay button')].find((x) => x.textContent.trim() === n); b?.click(); return !!b }, 'Discard'), 'crafted discard confirm', 4000)
+      const wantC = `${crafted} is a folder now; nothing was discarded`
+      await until(() => refusedToast().then((t) => t.includes(wantC)), 'crafted refusal', 4000)
+      ok((await refusedToast()).includes(wantC), `a file named ${JSON.stringify(crafted)} still gets the folder refusal`, (await refusedToast()).slice(0, 160))
     }
-    ok(!esd.errors.length, 'no page errors on a refused discard', esd.errors.join(' | '))
-    await esd.page.evaluate(() => localStorage.removeItem('gitx.lang'))
-    await esd.page.close()
+    ok(!refused.errors.length, 'no page errors on a refused discard', refused.errors.join(' | '))
+    await refused.page.close()
 
     // a slow diff of a file left behind never shows under the next file's header (the pane moved on)
     write('a.txt', 'one\nTWO\nthree\npane A\n')
@@ -1385,18 +1382,7 @@ try {
     await clickIn(moved.page, '.sheet .history-bar button', 'Retry all')
     await until(() => moved.page.evaluate(() => document.querySelector('#toasts')?.innerText || '').then((t) => t.includes('The original project cannot be reached')), 'refused toast', 4000)
     ok((await moved.page.evaluate(() => document.querySelector('#toasts')?.innerText || '')).includes('The original project cannot be reached'), 'Retry in a tab whose remote moved says the original project cannot be reached (R15-S2)')
-    // the worker's refusal is shown in the panel's language
-    const ES = JSON.parse(readFileSync(path.join(PLUGIN, 'panel', 'locales', 'es.json'), 'utf8'))
-    await moved.page.evaluate(() => localStorage.setItem('gitx.lang', 'es'))
     await moved.page.close()
-    const movedEs = await openPage({ doc: tabDoc({ kind: 'pipelines', branch: 'main', pipelineId: 7, project: PROJ }), stubs: { ...pipeStubs, 'git:pipelineAct': () => { throw new Error('The original project cannot be reached') } } })
-    await until(() => body(movedEs.page).then((t) => t.includes('lint')), 'moved run in Spanish', 6000)
-    await clickIn(movedEs.page, '.sheet .history-bar button', ES['Retry all'] || 'Retry all')
-    const esToast = () => movedEs.page.evaluate(() => document.querySelector('#toasts')?.innerText || '')
-    await until(() => esToast().then((t) => t.includes(ES['The original project cannot be reached'])), 'refused toast in Spanish', 4000)
-    ok((await esToast()).includes(ES['The original project cannot be reached']), 'the refusal is shown in the panel language', (await esToast()).slice(0, 120))
-    await movedEs.page.evaluate(() => localStorage.removeItem('gitx.lang'))
-    await movedEs.page.close()
 
     // the tab's run deleted after the list was read: not loaded
     const deleted = await openPage({ doc: tabDoc({ kind: 'pipelines', branch: 'main', pipelineId: 7, project: PROJ }), stubs: { ...pipeStubs, 'git:pipelineJobs': () => { throw new Error('not found') } } })

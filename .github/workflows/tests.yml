@@ -1,7 +1,7 @@
 # Runs the test suites on GitHub's machines (Windows, like the owner's own computer).
 #
 # One job per browser suite, so no two browser suites ever share a machine; the quick logic
-# suites together in one job; the build check and the translation check in one job.
+# suites together in one job; the build check in one job.
 # Every suite reports through its exit code; there are no automatic retries, so a flaky
 # failure stays visible.
 #
@@ -160,7 +160,6 @@ jobs:
             build)
               run build node ../tools/build.mjs
               run build-unchanged git diff --exit-code --stat -- ../panel
-              run i18n node ../tools/i18n.mjs --check
               ;;
             e2e|zoom|mobile|sidebar|detach|diff-tabs|bitbucket|azure|compare|branch-start)
               run "$SUITE" node "$SUITE.mjs" .. "$shots/$SUITE" ;;
