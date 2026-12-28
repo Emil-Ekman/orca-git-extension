@@ -1762,7 +1762,8 @@ function opencodeRefusedStandalone(stderr) {
 const COPILOT_NO_TOOLS = ['--available-tools=', '--deny-tool=shell', '--deny-tool=write', '--deny-tool=url', '--deny-tool=memory', '--disable-builtin-mcps', '--no-custom-instructions', '--no-ask-user']
 const AI = {
   claude: { bin: 'claude', args: ['-p', '--output-format', 'text'], name: 'Claude Code', session: (p) => `claude "${p}"` },
-  codex: { bin: 'codex', args: ['exec', '--skip-git-repo-check', '-'], name: 'Codex', session: (p) => `codex "${p}"` },
+  // the model goes before "-" (the prompt on stdin), which ends the options
+  codex: { bin: 'codex', args: ['exec', '--skip-git-repo-check', '-'], withModel: (m) => ['exec', '--skip-git-repo-check', '--model', m, '-'], name: 'Codex', session: (p) => `codex "${p}"` },
   // `opencode run` reads the message from stdin; `opencode <folder>` opens that folder, so a session's prompt is --prompt.
   // --standalone: a server of this very run must read the inline config — an opencode service already
   // running keeps the agents it started with, and the custom one comes back not found
@@ -1842,7 +1843,7 @@ async function readRegistryPath() {
 }
 // An agent's program for the day: { bin, env } or null. Refresh in the AI dialog looks again (forgetAgents).
 const agentFound = new Map()
-const forgetAgents = () => (agentFound.clear(), (registryRead = null), forgetPrograms())
+const forgetAgents = () => (agentFound.clear(), modelLists.clear(), (registryRead = null), forgetPrograms())
 function agentProgram(a) {
   // tests only: GIT_CONTROL_AI_BIN_DIR holds stand-ins named <bin>.mjs, which run with Node
   const stand = process.env.GIT_CONTROL_AI_BIN_DIR
@@ -1867,6 +1868,56 @@ function agentProgram(a) {
   return p
 }
 
+/**
+ * The model an agent answers with. Nothing chosen: no option at all, the CLI's own default (the command line of before).
+ * Each CLI's documentation, for its option and for what can be offered without a login or a prompt:
+ *   Claude Code  --model <alias or full name>; aliases fable, opus, sonnet, haiku (code.claude.com/docs/en/model-config,
+ *                code.claude.com/docs/en/cli-reference). No command lists models: the aliases, and Other…
+ *   Codex        --model, -m (learn.chatgpt.com/docs/developer-commands?surface=cli); `codex debug models` prints the
+ *                model catalog Codex sees as JSON (same page): its entries with visibility "list", read on demand
+ *   OpenCode     --model provider/model on `opencode run` (opencode.ai/docs/models). The CLI page documents no command
+ *                that lists models (opencode.ai/docs/cli): Other… only
+ *   Copilot      --model auto or a model ID of the Supported models table (docs.github.com/en/copilot/reference/
+ *                copilot-cli-reference/cli-command-reference). No command lists models: auto, and Other…
+ * The ID reaches cmd.exe for a .cmd agent on Windows: plain characters only, never read as an option.
+ */
+const MODEL_ID = /^(?!-)[A-Za-z0-9._\-/:@]{1,100}$/
+/** A model ID as asked for: '' for the agent's default; anything else must be a plain ID or it is refused. */
+function modelId(m) {
+  if (m == null || m === '') return ''
+  if (typeof m !== 'string' || !MODEL_ID.test(m)) throw new GitError('A model ID may hold only letters, digits and . _ - / : @, may not start with -, and has at most 100 characters')
+  return m
+}
+const MODEL_STABLE = { claude: ['fable', 'opus', 'sonnet', 'haiku'], codex: [], opencode: [], copilot: ['auto'] }
+const modelLists = new Map() // agent -> { day, p }: read once a day; Refresh reads again
+/** What a model picker offers for an agent: [{ id, name }], from the CLI where it can list them, else the documented names. */
+function agentModels(agent) {
+  const day = new Date().toDateString()
+  const hit = modelLists.get(agent)
+  if (hit && hit.day === day) return hit.p
+  const stable = (MODEL_STABLE[agent] || []).map((id) => ({ id, name: id }))
+  const p = (async () => {
+    if (agent !== 'codex') return { models: stable, listed: false }
+    const prog = await agentProgram(AI.codex)
+    if (!prog) return { models: stable, listed: false }
+    const r = await runProc(prog.bin, ['debug', 'models'], { timeout: 15_000, env: prog.env })
+    try {
+      const models = JSON.parse(r.stdout).models.filter((x) => x && x.visibility === 'list' && MODEL_ID.test(x.slug)).map((x) => ({ id: x.slug, name: String(x.display_name || x.slug).slice(0, 80) }))
+      return { models, listed: true }
+    } catch {
+      return { models: stable, listed: false }
+    }
+  })()
+  modelLists.set(agent, { day, p })
+  return p
+}
+/** An agent with the model it answers with: AI[id] and { model }. */
+const agentOf = (pick) => {
+  const id = typeof pick === 'string' ? pick : pick?.id
+  return { ...(AI[id] || AI.claude), model: typeof pick === 'object' ? modelId(pick?.model) : '' }
+}
+const argsOf = (a) => (!a.model ? a.args : a.withModel ? a.withModel(a.model) : [...a.args, '--model', a.model])
+
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g // colour codes
 /** One prompt to one agent CLI: the prompt on stdin, the answer on stdout. */
 async function askAI(a, prompt, opts) {
@@ -1876,10 +1927,11 @@ async function askAI(a, prompt, opts) {
     const prog = await agentProgram(a)
     if (!prog) return { code: -1, stdout: '', stderr: `${a.bin} not found` }
     const run = (args) => runProc(prog.bin, args, { ...opts, ...(dir ? { cwd: dir, localCwd: true } : {}), env: prog.env, input: prompt })
-    let r = await run(a.args)
+    const args = argsOf(a)
+    let r = await run(args)
     // OpenCode 1.x has no --standalone and refuses it (it prints the usage of `opencode run`): only then
     // once more without it. 1.x has no background service, so its own server reads the inline agent.
-    if (a.flagRefused?.(r)) r = await run(a.args.filter((x) => x !== a.flagRefused.flag))
+    if (a.flagRefused?.(r)) r = await run(args.filter((x) => x !== a.flagRefused.flag))
     return { ...r, stdout: r.stdout.replace(ANSI, '').replace(/\r\n/g, '\n') }
   } finally {
     if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
@@ -1894,11 +1946,14 @@ function aiFailure(a, r) {
   if (a.bin === 'opencode' && lines.some((l) => /Agent not found/i.test(l)))
     return new GitError('OpenCode did not load the answer-only agent of Git Control. Update OpenCode (opencode upgrade) and try again; if it still fails, stop the OpenCode background service and try again.')
   const at = lines.findIndex((l) => /^\s*Error:/.test(l))
+  // a chosen model the CLI refuses: say so, and that the default answers; it is never swapped for another
+  if (a.model && lines.some((l) => /model/i.test(l) && /not (found|available|supported|exist|allowed|enabled|valid)|unknown|invalid|unsupported|no access|does not have access|isn't|is not|cannot|can't|denied|unavailable/i.test(l)))
+    return new GitError(`The model ${a.model} is not available for ${a.name} with this account. Choose "Agent default" under Model, or another model.\n${(at >= 0 ? lines.slice(at, at + 2) : lines.slice(-2)).join('\n')}`)
   return new GitError((at >= 0 ? lines.slice(at, at + 3) : lines.slice(-3)).join('\n') || `${a.name} failed`)
 }
 
 async function aiCommitMessage(repo, agent, { instructions = '', scope: want = 'auto' } = {}) {
-  const a = AI[agent] || AI.claude
+  const a = agentOf(agent)
   let diff = want === 'all' ? '' : await git(repo, ['diff', '--cached', '--no-color', '-U2'])
   let scope = 'staged changes'
   if (want === 'staged' && !diff.trim()) throw new GitError('Nothing is staged')
@@ -1928,7 +1983,7 @@ async function aiCommitMessage(repo, agent, { instructions = '', scope: want = '
 
 /** Open a terminal in the repo's Orca workspace running the agent with a conflict-resolution prompt. */
 async function aiResolve(orca, repo, agent) {
-  const a = AI[agent] || AI.claude
+  const a = agentOf(agent)
   const { rows, scanFailed } = await listWorkspaces(orca)
   const ws = rows.find((w) => isWorkspaceOf(w, repo))
   if (!ws) throw new GitError(scanFailed ? WORKSPACES_UNAVAILABLE : 'This repository is not an Orca workspace, so a terminal cannot be opened for it')
@@ -5090,7 +5145,7 @@ async function forgeFileText(w, via, head, filePath) {
  * and returns the whole file, merged. Nothing is written here; the panel shows it or saves it.
  */
 async function aiResolveFile(repo, file, agent) {
-  const a = AI[agent] || AI.claude
+  const a = agentOf(agent)
   const full = await workPath(repo, file)
   const text = await fsx.read(full, 'utf8')
   if (!/^<<<<<<< /m.test(text)) throw new GitError(`${file} has no conflict markers`)
@@ -5160,7 +5215,7 @@ async function commitCheck(repo) {
 
 /** AI explains a commit or a pull/merge request in plain words: what changed, why, what to watch. */
 async function aiExplain(input, agent) {
-  const a = AI[agent] || AI.claude
+  const a = agentOf(agent)
   let title = ''
   let diff = ''
   if (input.item) {
@@ -5188,7 +5243,7 @@ async function aiExplain(input, agent) {
 }
 
 async function aiReview(input, agent) {
-  const a = AI[agent] || AI.claude
+  const a = agentOf(agent)
   const mat = await reviewMaterial(input)
   if (!mat.diff.trim()) throw new GitError('This request has no changes to review')
   const diff = mat.diff.length > 90_000 ? mat.diff.slice(0, 90_000) + '\n… (diff truncated)' : mat.diff
@@ -5221,7 +5276,7 @@ async function aiReview(input, agent) {
 // A branch against the branch it would merge into (what the merge request will show), or the staged
 // changes before a commit. Nothing leaves the machine but the prompt to the AI CLI.
 async function aiReviewLocal(repo, { source, target, staged, instructions } = {}, agent) {
-  const a = AI[agent] || AI.claude
+  const a = agentOf(agent)
   let diff
   let what
   if (staged) {
@@ -5294,7 +5349,7 @@ async function aiReviewLocal(repo, { source, target, staged, instructions } = {}
 
 // ---------- AI: merge request title and description ----------
 async function aiMrDescription(repo, { target, source, instructions }, agent) {
-  const a = AI[agent] || AI.claude
+  const a = agentOf(agent)
   const info = await mrInfo(repo, req(target, 'target branch'), source)
   const base = (await branchRef(repo, info.target, info.remote)) || info.target
   let diff = await git(repo, ['diff', '--no-color', '-U2', `${base}...${info.sourceRef}`]).catch(() => '')
@@ -6414,9 +6469,28 @@ Click to open Git Control`
       return 'claude'
     }
   }
-  orca.panels.handle('ai.commitMessage', async ({ repo, agent, instructions, scope } = {}) =>
-    aiCommitMessage(reqPath(repo, 'repo'), AI[agent] ? agent : await agentSetting(), { instructions, scope })
-  )
+  // The model kept for each agent, apart for commit messages and reviews: { commit: { claude: 'opus' }, review: {} }
+  const keptModels = async () => {
+    const v = await storageGet('ai.models')
+    const side = (x) => Object.fromEntries(Object.entries(x && typeof x === 'object' ? x : {}).filter(([k, m]) => AI[k] && typeof m === 'string' && MODEL_ID.test(m)))
+    return { commit: side(v?.commit), review: side(v?.review) }
+  }
+  /**
+   * The agent and model a request answers with: the ones it names (a model as given, '' for the default), else the
+   * kept ones. Explain, a conflicting file and a merge request's text use the commit message's model of that agent.
+   */
+  const pickAgent = async (input, use = 'commit') => {
+    const id = AI[input?.agent] ? input.agent : use === 'review' ? await reviewAgentSetting() : await agentSetting()
+    const model = input?.model !== undefined ? modelId(input.model) : (await keptModels())[use][id] || ''
+    return { id, model }
+  }
+  orca.panels.handle('ai.commitMessage', async (input = {}) => aiCommitMessage(reqPath(input.repo, 'repo'), await pickAgent(input), { instructions: input.instructions, scope: input.scope }))
+  // What the Model picker offers for an agent; asked when a dialog shows that agent, kept for the day
+  orca.panels.handle('ai.models', async ({ agent, fresh } = {}) => {
+    if (!AI[agent]) throw new GitError('Unknown agent')
+    if (fresh) modelLists.delete(agent)
+    return agentModels(agent)
+  })
   // The panel's language, chosen in Git Control itself (the globe at the top right) and kept in the plugin's own storage
   orca.panels.handle('ui.language', async (input) => {
     const lang = input?.lang
@@ -6427,6 +6501,15 @@ Click to open Git Control`
     const agent = input?.agent
     if (input?.fresh) forgetAgents()
     if (agent && AI[agent]) await orca.host.call('settings.set', { key: input.review ? 'aiReviewAgent' : 'aiAgent', value: agent }).catch(() => {})
+    // a model chosen for that agent ('' is its default), checked here as well as in the panel
+    if (agent && AI[agent] && input.model !== undefined) {
+      const model = modelId(input.model)
+      const kept = await keptModels()
+      const side = kept[input.review ? 'review' : 'commit']
+      if (model) side[agent] = model
+      else delete side[agent]
+      await storageSet('ai.models', kept)
+    }
     const available = {}
     await Promise.all(
       Object.entries(AI).map(async ([k, v]) => {
@@ -6438,11 +6521,12 @@ Click to open Git Control`
     return {
       agent: settings.aiAgent || 'claude',
       reviewAgent: settings.aiReviewAgent || settings.aiAgent || 'claude',
+      models: await keptModels(),
       agents: Object.entries(AI).map(([id, v]) => ({ id, name: v.name, available: available[id] }))
     }
   })
-  orca.panels.handle('ai.explain', async (input = {}) => aiExplain(input, AI[input.agent] ? input.agent : await agentSetting()))
-  orca.panels.handle('ai.resolveFile', async ({ repo, file, agent } = {}) => aiResolveFile(reqPath(repo, 'repo'), req(file, 'file'), AI[agent] ? agent : await agentSetting()))
+  orca.panels.handle('ai.explain', async (input = {}) => aiExplain(input, await pickAgent(input)))
+  orca.panels.handle('ai.resolveFile', async (input = {}) => aiResolveFile(reqPath(input.repo, 'repo'), req(input.file, 'file'), await pickAgent(input)))
   orca.panels.handle('ai.resolve', async ({ repo } = {}) => aiResolve(orca, reqPath(repo, 'repo'), await agentSetting()))
   orca.panels.handle('repo.ignoreGraphFiles', async ({ repo } = {}) => ignoreGraphFiles(reqPath(repo, 'repo')).then(() => ({ ok: true })))
   orca.panels.handle('mr.info', async ({ repo, target, source, defaultTarget } = {}) => {
@@ -6460,8 +6544,8 @@ Click to open Git Control`
   orca.panels.handle('reviews.list', ({ repo, fresh, quick } = {}) => reviewsList(orca, repo, { fresh, quick: !!quick }))
   // Show more under All: the next page of merged ones only
   orca.panels.handle('reviews.moreMerged', ({ repo, page } = {}) => reviewsList(orca, repo, { page, mergedOnly: true }))
-  orca.panels.handle('ai.review', async (input = {}) => aiReview(input, AI[input.agent] ? input.agent : await reviewAgentSetting()))
-  orca.panels.handle('ai.reviewLocal', async (input = {}) => aiReviewLocal(reqPath(input.repo, 'repo'), input, AI[input.agent] ? input.agent : await reviewAgentSetting()))
+  orca.panels.handle('ai.review', async (input = {}) => aiReview(input, await pickAgent(input, 'review')))
+  orca.panels.handle('ai.reviewLocal', async (input = {}) => aiReviewLocal(reqPath(input.repo, 'repo'), input, await pickAgent(input, 'review')))
   orca.panels.handle('reviews.act', (input = {}) => reviewAct(input))
   orca.panels.handle('reviews.members', async (input = {}) => {
     if (input.provider !== 'gitlab') throw new GitError('Expected a GitLab merge request')
@@ -6481,7 +6565,7 @@ Click to open Git Control`
     // same terminal setup as the merge request dialog, for a host instead of a repository
     return runSetup(orca, null, step, host, 'Review inbox setup')
   })
-  orca.panels.handle('ai.mrDescription', async (input = {}) => aiMrDescription(reqPath(input.repo, 'repo'), input, AI[input.agent] ? input.agent : await agentSetting()))
+  orca.panels.handle('ai.mrDescription', async (input = {}) => aiMrDescription(reqPath(input.repo, 'repo'), input, await pickAgent(input)))
   orca.panels.handle('reviews.diff', async (input = {}) => {
     const m = await reviewMaterial(input)
     const cut = m.diff.length > 1_500_000 || !!m.cut

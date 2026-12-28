@@ -1603,5 +1603,14 @@
   "{name} is a folder now; nothing was staged": "{name} ahora es una carpeta; no se preparó nada",
   "{name} is a folder now; nothing was unstaged": "{name} ahora es una carpeta; no se quitó nada de preparados",
   "The repository could not be read just now, so its actions are not offered. Try again.": "No se pudo leer el repositorio en este momento, así que no se ofrecen sus acciones. Inténtalo de nuevo.",
-  "{path} is not a folder": "{path} no es una carpeta"
+  "{path} is not a folder": "{path} no es una carpeta",
+  "Model": "Modelo",
+  "Agent default": "Predeterminado del agente",
+  "Other…": "Otro…",
+  "Model ID": "ID del modelo",
+  "Model ID, e.g. {example}": "ID del modelo, p. ej. {example}",
+  "{model} (not in the list)": "{model} (no está en la lista)",
+  "Use the agent default": "Usar el predeterminado del agente",
+  "A model ID may hold only letters, digits and . _ - / : @, may not start with -, and has at most 100 characters": "Un ID de modelo solo puede tener letras, dígitos y . _ - / : @, no puede empezar por - y tiene como máximo 100 caracteres",
+  "The model {model} is not available for {agent} with this account. Choose \"Agent default\" under Model, or another model.": "El modelo {model} no está disponible para {agent} con esta cuenta. Elige \"Predeterminado del agente\" en Modelo, u otro modelo."
 }
