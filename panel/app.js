@@ -9107,9 +9107,10 @@ async function mergeRequestDialog(target, source, swapped, { fromButton = false 
     if (!info.commits.length) return toast(t('{source} and {target} have the same commits: there is nothing to merge.', { source: info.source, target: info.target }), 'error')
   }
   const isGh = info.kind === 'github'
+  const isAz = info.kind === 'azure' // the web page creates it: only the branches are handed over
   const isBb = info.kind === 'bitbucket' // pull requests; reviewers only (no assignees), no squash when it is opened
-  const noun = isGh || isBb ? t('pull request') : t('merge request')
-  const service = isGh ? 'GitHub' : isBb ? 'Bitbucket' : info.host
+  const noun = isGh || isBb || isAz ? t('pull request') : t('merge request')
+  const service = isGh ? 'GitHub' : isBb ? 'Bitbucket' : isAz ? 'Azure DevOps' : info.host
   const humanize = (b) => b.replace(/^[\w-]+\//, '').replace(/[-_]+/g, ' ').replace(/^./, (c) => c.toUpperCase())
 
   const defaultsOf = (i) => ({ title: i.defaults?.title ?? (i.commits.length === 1 ? i.commits[0] : humanize(i.source)), body: i.defaults?.body ?? i.commits.map((c) => `- ${c}`).join('\n') })
@@ -9131,8 +9132,8 @@ async function mergeRequestDialog(target, source, swapped, { fromButton = false 
   const peopleNote = h('div', { class: 'dim pp-note' }, h('span', { class: 'spinner' }), t('Loading members…'))
   const gitlabOpts = isBb
     ? h('div', { class: 'mr-opts' }, h('label', { class: 'check' }, removeSource, t('Close source branch after the pull request is merged')))
-    : !isGh && h('div', { class: 'mr-opts' }, h('label', { class: 'check' }, removeSource, t('Delete source branch when merge request is accepted')), h('label', { class: 'check' }, squash, t('Squash commits when merge request is accepted')))
-  request('mr.people', { repo, query: '' }, 30000).then(
+    : !isGh && !isAz && h('div', { class: 'mr-opts' }, h('label', { class: 'check' }, removeSource, t('Delete source branch when merge request is accepted')), h('label', { class: 'check' }, squash, t('Squash commits when merge request is accepted')))
+  if (!isAz) request('mr.people', { repo, query: '' }, 30000).then(
     (r) => {
       peopleNote.remove()
       if (!r.via) {
@@ -9167,6 +9168,7 @@ async function mergeRequestDialog(target, source, swapped, { fromButton = false 
     createBtn.title = can ? t('Push and create the {noun} on {service} right here', { noun, service }) : t('Needs {cli}, set up once', { cli: info.tools.cli })
     linkBtn.disabled = createBtn.disabled = !hasPair()
     clear(note)
+    if (isAz) return note.append(icon('open', 13), h('div', { class: 'grow' }, h('b', null, t('Open link')), ' ', t('opens {service} with both branches filled in: write the title there and press Create.', { service })))
     if (!can && info.tools.http) note.append(httpNotice(info.tools.http, () => ((info.tools.via = 'git'), delete info.tools.http, drawButtons())))
     if (can)
       note.append(
@@ -9250,6 +9252,7 @@ async function mergeRequestDialog(target, source, swapped, { fromButton = false 
   }
   async function submit(web) {
     if (busy) return // one create at a time
+    if (isAz) web = true
     if (!web && !info.tools.via) {
       // first time: set the CLI up (or just sign in) in a terminal; "Check again" enables one click
       return setup(isBb ? 'bb-login' : info.tools.installed ? (isGh ? 'gh-login' : 'glab-login') : isGh ? 'gh-install' : 'glab-install')
@@ -9374,7 +9377,7 @@ async function mergeRequestDialog(target, source, swapped, { fromButton = false 
     h('div', { class: 'mr-route' }, h('span', { class: 'ref' }, icon('branch', 10), h('span', { class: 'ref-t' }, info.source)), icon('right', 14), h('span', { class: 'mr-target-ref' }, icon('branch', 10), targetBox), swapBtn),
     pairNote,
     info.needsPush && h('div', { class: 'dim mr-note' }, icon('push', 12), info.upstream ? t('{branch} has commits not on {remote} yet; it is pushed first.', { branch: info.source, remote: info.remote }) : t('{branch} is not on {remote} yet; it is pushed first.', { branch: info.source, remote: info.remote })),
-    h(
+    !isAz && h(
       'div',
       { class: 'field' },
       h(
@@ -9428,15 +9431,15 @@ async function mergeRequestDialog(target, source, swapped, { fromButton = false 
       ),
       aiWrap(title)
     ),
-    h('div', { class: 'field' }, h('label', null, t('Description')), aiWrap(body)),
-    h('div', { class: `mr-people${isBb ? ' mr-people-one' : ''}` }, peopleNote, !isBb && h('div', { class: 'field' }, h('label', { class: 'row' }, t('Assignees'), h('span', { class: 'grow' }), assignees.meBtn), assignees.el), h('div', { class: 'field' }, h('label', { class: 'row' }, isGh || isBb ? t('Reviewers (Create now only)') : t('Reviewers'), h('span', { class: 'grow' }), !isBb && reviewers.meBtn), reviewers.el)),
+    !isAz && h('div', { class: 'field' }, h('label', null, t('Description')), aiWrap(body)),
+    !isAz && h('div', { class: `mr-people${isBb ? ' mr-people-one' : ''}` }, peopleNote, !isBb && h('div', { class: 'field' }, h('label', { class: 'row' }, t('Assignees'), h('span', { class: 'grow' }), assignees.meBtn), assignees.el), h('div', { class: 'field' }, h('label', { class: 'row' }, isGh || isBb ? t('Reviewers (Create now only)') : t('Reviewers'), h('span', { class: 'grow' }), !isBb && reviewers.meBtn), reviewers.el)),
     gitlabOpts,
-    h('label', { class: 'check' }, draft, t('Draft (Create now only)')),
+    !isAz && h('label', { class: 'check' }, draft, t('Draft (Create now only)')),
     note,
-    h('div', { class: 'buttons' }, h('button', { type: 'button', class: 'btn', onClick: () => !busy && close() }, t('Cancel')), h('span', { class: 'grow' }), h('button', { type: 'button', class: 'btn ai-review-btn', title: t('Let AI review these changes before anyone else sees them'), onClick: () => localReviewModal({ source: info.source, target: info.target, onNext: () => {} }) }, icon('sparkle', 13), t('Review with AI first')), linkBtn, createBtn)
+    h('div', { class: 'buttons' }, h('button', { type: 'button', class: 'btn', onClick: () => !busy && close() }, t('Cancel')), h('span', { class: 'grow' }), h('button', { type: 'button', class: 'btn ai-review-btn', title: t('Let AI review these changes before anyone else sees them'), onClick: () => localReviewModal({ source: info.source, target: info.target, onNext: () => {} }) }, icon('sparkle', 13), t('Review with AI first')), linkBtn, !isAz && createBtn)
   )
   setPair(info)
-  const box = h('div', { class: 'dialog mr-dialog', role: 'dialog' }, h('h3', null, isGh || isBb ? t('New pull request') : t('New merge request')), form)
+  const box = h('div', { class: 'dialog mr-dialog', role: 'dialog' }, h('h3', null, isGh || isBb || isAz ? t('New pull request') : t('New merge request')), form)
   const overlay = h('div', { class: 'overlay', onMousedown: (e) => e.target === overlay && softClose() }, box)
   mountOverlay(overlay, close)
   document.addEventListener('keydown', onKey)
@@ -9685,7 +9688,7 @@ async function viewReviews() {
         h('div', { class: 'row' }, icon('globe', 14), h('strong', null, t('Connect {host}', { host: p.host }))),
         p.problem && h('div', { class: 'setup-problem' }, icon('alert', 12), h('span', null, p.problem)),
         p.http && httpNotice(p.http, () => loadReviews(true).then(() => renderView({ force: true }), (e) => toast(e.message, 'error'))),
-        h('div', { class: 'dim' }, p.provider === 'bitbucket' ? (p.problem ? t('Git keeps a login for {host} that cannot read pull requests (often Git Credential Manager\'s Bitbucket sign-in). Create a Bitbucket API token (repositories and pull requests), then replace the saved login with your Bitbucket user name and the token.', { host: p.host }) : t('See and approve its pull requests here, with the login Git keeps for {host}: create a Bitbucket API token (repositories and pull requests), then save your Bitbucket user name and the token in Git once.', { host: p.host })) : p.provider === 'github' ? t('See and approve its pull requests here. Needs {cli}, set up once.', { cli: p.cli }) : t('See and approve its merge requests here. Needs {cli}, set up once.', { cli: p.cli })),
+        h('div', { class: 'dim' }, p.provider === 'bitbucket' ? (p.problem ? t('Git keeps a login for {host} that cannot read pull requests (often Git Credential Manager\'s Bitbucket sign-in). Create a Bitbucket API token (repositories and pull requests), then replace the saved login with your Bitbucket user name and the token.', { host: p.host }) : t('See and approve its pull requests here, with the login Git keeps for {host}: create a Bitbucket API token (repositories and pull requests), then save your Bitbucket user name and the token in Git once.', { host: p.host })) : p.provider === 'azure' ? t('See its pull requests here. Needs the Azure CLI ({cli}), set up once.', { cli: p.cli }) : p.provider === 'github' ? t('See and approve its pull requests here. Needs {cli}, set up once.', { cli: p.cli }) : t('See and approve its merge requests here. Needs {cli}, set up once.', { cli: p.cli })),
         h(
           'div',
           { class: 'actions-wrap' },
@@ -9724,11 +9727,12 @@ async function viewReviews() {
   const items = scoped.filter(fn).sort((a, b) => rank(b) - rank(a))
   const openItems = items.filter(isOpenMr)
   for (const u of [...state.rvSel]) if (!openItems.some((it) => it.url === u)) state.rvSel.delete(u)
+  const pickable = openItems.filter((it) => !readOnlyMr(it))
   const selAll = h('input', { type: 'checkbox', class: 'rv-check', title: t('Select all'), 'aria-label': t('Select all') })
-  selAll.checked = openItems.length > 0 && openItems.every((it) => state.rvSel.has(it.url))
-  selAll.indeterminate = !selAll.checked && openItems.some((it) => state.rvSel.has(it.url))
+  selAll.checked = pickable.length > 0 && pickable.every((it) => state.rvSel.has(it.url))
+  selAll.indeterminate = !selAll.checked && pickable.some((it) => state.rvSel.has(it.url))
   selAll.addEventListener('change', () => {
-    for (const it of openItems) selAll.checked ? state.rvSel.add(it.url) : state.rvSel.delete(it.url)
+    for (const it of pickable) selAll.checked ? state.rvSel.add(it.url) : state.rvSel.delete(it.url)
     root.querySelectorAll('.review-row').forEach((r) => r.classList.toggle('sel', state.rvSel.has(r.dataset.url)))
     root.querySelectorAll('.review-row .rv-check').forEach((c) => (c.checked = state.rvSel.has(c.closest('.review-row').dataset.url)))
     drawBulk()
@@ -9737,7 +9741,7 @@ async function viewReviews() {
     h(
       'div',
       { class: 'section-head rv-head' },
-      openItems.length > 0 && selAll,
+      pickable.length > 0 && selAll,
       { todo: { me: t('Asked of you, until merged'), can: t('You may merge these'), mine: t('Opened by you, until merged'), all: t('Open, whoever opened them, until merged') }[who], all: t('Every merge request, open and merged') }[filter],
       h('span', { class: 'count' }, items.length)
     )
@@ -9753,7 +9757,7 @@ async function viewReviews() {
       )
     )
   const list = h('div', { class: 'rv-list' })
-  const onSelect = () => ((selAll.checked = openItems.every((x) => state.rvSel.has(x.url))), (selAll.indeterminate = !selAll.checked && openItems.some((x) => state.rvSel.has(x.url))), drawBulk())
+  const onSelect = () => ((selAll.checked = pickable.every((x) => state.rvSel.has(x.url))), (selAll.indeterminate = !selAll.checked && pickable.some((x) => state.rvSel.has(x.url))), drawBulk())
   const mergedItems = items.filter((it) => !isOpenMr(it)).sort((a, b) => (b.mergedAt || b.updated) - (a.mergedAt || a.updated))
   if (filter === 'all' && mergedItems.length) {
     // two groups: still open, then merged by day
@@ -9871,6 +9875,8 @@ async function runReviewActions(list, action, root) {
   if (failed.length) toast(failed.join('\n'), 'error', 9000)
   await refreshReviewsAfterAction()
 }
+/** Azure DevOps: its pull requests are only read here so far, so nothing that would change one is offered. */
+const readOnlyMr = (it) => it.provider === 'azure'
 const mrNounShort = (it) => (it.provider === 'gitlab' ? t('merge request') : t('pull request'))
 
 /* ---- the merge queue: merges run in the worker, one at a time per project; rows show where each is ---- */
@@ -10142,7 +10148,7 @@ function reviewRow(it, { onSelect, filter, showRepo = filter === 'all' } = {}) {
   const row = h(
     'div',
     { class: `review-row ${state.rvSel.has(it.url) ? 'sel' : ''} ${done ? 'rv-done' : ''}`, 'data-url': it.url, role: 'button', tabindex: 0, title: t('Open {ref}', { ref: mrRef(it) }), onClick: show, _aim: (pressed) => readAhead(mrDetailKey(it), () => mrDetailRead(it), pressed), onKeydown: (e) => (e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget && (e.preventDefault(), show()) },
-    done ? h('span', { class: 'rv-check-gap' }) : check,
+    done || readOnlyMr(it) ? h('span', { class: 'rv-check-gap' }) : check,
     h('span', { class: 'review-icon', title: it.state === 'merged' ? t('Merged') : it.state === 'closed' ? t('Closed') : t('Open') }, icon('merge', done ? 13 : 15)),
     h(
       'div',
@@ -10184,8 +10190,8 @@ function reviewRow(it, { onSelect, filter, showRepo = filter === 'all' } = {}) {
       'div',
       { class: 'review-actions' },
       h('span', { class: 'rv-result' }),
-      !done && !isMine(it) && !it.myApproved && h('button', { class: 'btn sm rv-approve', title: t('Approve {ref}', { ref: mrRef(it) }), onClick: act('approve') }, icon('check', 12), t('Approve')),
-      !done && h('button', { class: `btn sm rv-merge ${it.myApproved || isMine(it) ? 'primary' : ''}`, title: ciBusy(it) ? (it.provider === 'gitlab' ? t('GitLab merges {ref} as soon as its pipeline passes', { ref: mrRef(it) }) : t('Merges in the background as soon as the pipeline passes (and whatever else it waits for)')) : t('Merge {ref} now (if it can be merged)', { ref: mrRef(it) }), onClick: act('merge') }, icon('merge', 12), ciBusy(it) ? t('Merge when CI passes') : t('Merge now')),
+      !done && !readOnlyMr(it) && !isMine(it) && !it.myApproved && h('button', { class: 'btn sm rv-approve', title: t('Approve {ref}', { ref: mrRef(it) }), onClick: act('approve') }, icon('check', 12), t('Approve')),
+      !done && !readOnlyMr(it) && h('button', { class: `btn sm rv-merge ${it.myApproved || isMine(it) ? 'primary' : ''}`, title: ciBusy(it) ? (it.provider === 'gitlab' ? t('GitLab merges {ref} as soon as its pipeline passes', { ref: mrRef(it) }) : t('Merges in the background as soon as the pipeline passes (and whatever else it waits for)')) : t('Merge {ref} now (if it can be merged)', { ref: mrRef(it) }), onClick: act('merge') }, icon('merge', 12), ciBusy(it) ? t('Merge when CI passes') : t('Merge now')),
       h('button', { class: 'icon-btn', title: t('Open the {noun} in the browser', { noun }), onClick: (e) => (e.stopPropagation(), open()) }, icon('open', 14)),
       h('span', { class: 'review-chev', 'aria-hidden': 'true' }, icon('right', 14))
     )
@@ -10325,7 +10331,7 @@ async function aiReviewModal(it) {
     h('div', { class: 'field' }, h('label', null, t('Instructions')), instructions),
     h('div', { class: 'field' }, h('div', { class: 'ai-msg-head' }, h('label', { class: 'row' }, t('Review'), verdictEl), genBtn), aiWrap(result)),
     status,
-    h('div', { class: 'buttons' }, h('button', { type: 'button', class: 'btn', onClick: close }, t('Close')), h('span', { class: 'grow' }), postBtns.comment, postBtns.changes, postBtns.approve)
+    h('div', { class: 'buttons' }, h('button', { type: 'button', class: 'btn', onClick: close }, t('Close')), h('span', { class: 'grow' }), ...(readOnlyMr(it) ? [] : [postBtns.comment, postBtns.changes, postBtns.approve]))
   )
   const overlay = h('div', { class: 'overlay', onMousedown: (e) => e.target === overlay && !busy && close() }, box)
   mountOverlay(overlay, close)
@@ -10819,6 +10825,7 @@ async function reviewDetailSheet(it, tab = 'overview') {
     wantTab = null
     if (id === 'changes') return reviewDiffSheet(it)
     if (id === 'pipeline') {
+      if (it.provider === 'azure') return openLink(d.url)
       if (localRepo && d.headSha) return openPipelines({ sha: d.headSha, branch: d.source })
       return openLink(it.provider === 'github' ? `${d.url}/checks` : it.provider === 'bitbucket' ? `${d.url.replace(/\/pull-requests\/\d+\/?$/, '')}/pipelines` : `${d.url}/pipelines`)
     }
@@ -11032,8 +11039,8 @@ async function reviewDetailSheet(it, tab = 'overview') {
         h('div', { class: 'mrd-label' }, t('Reviewers'),
           it.provider === 'gitlab' && d.state === 'open' && h('button', { type: 'button', class: 'link-btn mrd-edit-reviewers', 'aria-label': t('Edit reviewers'), onClick: editReviewers }, t('Edit'))),
         d.reviewers.length ? d.reviewers.map((r) => person(r.name, stateIcon(r.state))) : h('div', { class: 'dim' }, t('None'))),
-      // Bitbucket has no assignees
-      it.provider !== 'bitbucket' && h('div', { class: 'mrd-box' }, h('div', { class: 'mrd-label' }, t('Assignees')), d.assignees.length ? d.assignees.map((a) => person(a)) : h('div', { class: 'dim' }, t('None'))),
+      // Bitbucket and Azure DevOps have no assignees
+      it.provider !== 'bitbucket' && it.provider !== 'azure' && h('div', { class: 'mrd-box' }, h('div', { class: 'mrd-label' }, t('Assignees')), d.assignees.length ? d.assignees.map((a) => person(a)) : h('div', { class: 'dim' }, t('None'))),
       d.labels.length > 0 && h('div', { class: 'mrd-box' }, h('div', { class: 'mrd-label' }, t('Labels')), h('div', { class: 'mrd-labels' }, d.labels.map((l) => h('span', { class: 'pill role' }, l)))),
       (d.stats.add != null || d.stats.files != null) &&
         h('div', { class: 'mrd-box' }, h('div', { class: 'mrd-label' }, t('Changes')), h('div', { class: 'mono' }, d.stats.files != null && (d.stats.files === 1 ? t('{n} file', { n: d.stats.files }) : t('{n} files', { n: d.stats.files })) + ' ', d.stats.add != null && [h('span', { class: 'a' }, `+${d.stats.add}`), ' ', h('span', { class: 'd' }, `−${d.stats.del}`)]))
@@ -11104,6 +11111,7 @@ async function reviewDetailSheet(it, tab = 'overview') {
       )
     )
     if (!open) rows.push(rowEl(d.state === 'merged' ? 'merged' : '', icon(d.state === 'merged' ? 'merge' : 'x', 13), h('span', { class: 'grow' }, h('b', null, d.state === 'merged' ? t('Merged') : t('Closed')))))
+    else if (readOnlyMr(it)) rows.push(rowEl('mrw-merge', icon('merge', 13), h('span', { class: 'grow dim' }, m.reason), h('button', { class: 'btn', onClick: () => openLink(d.url) }, icon('open', 12), t('Open'))))
     else {
       const squash = h('input', { type: 'checkbox' })
       squash.checked = choices.squash ?? !!m.squash
@@ -11150,7 +11158,7 @@ async function reviewDetailSheet(it, tab = 'overview') {
             title: localRepo ? t('Show this commit') : t('Open this commit in the browser'),
             onClick: async () => {
               if (localRepo && (await call('commitShow', { hash: c.sha }).then(() => true, () => false))) return openCommit(c.sha)
-              openLink(it.provider === 'github' ? `${d.url}/commits/${c.sha}` : it.provider === 'bitbucket' ? `${d.url.replace(/\/pull-requests\/\d+\/?$/, '')}/commits/${c.sha}` : `${d.url}/diffs?commit_id=${c.sha}`)
+              openLink(it.provider === 'azure' ? `${d.url.replace(/\/pullrequest\/\d+\/?$/, '')}/commit/${c.sha}` : it.provider === 'github' ? `${d.url}/commits/${c.sha}` : it.provider === 'bitbucket' ? `${d.url.replace(/\/pull-requests\/\d+\/?$/, '')}/commits/${c.sha}` : `${d.url}/diffs?commit_id=${c.sha}`)
             }
           },
           h('span', { class: 'mono dim' }, c.sha.slice(0, 7)),
@@ -11170,11 +11178,11 @@ async function reviewDetailSheet(it, tab = 'overview') {
     const bar = h(
       'div',
       { class: 'mrd-bar' },
-      h('span', { class: 'dim grow' }, own ? t('Your own {noun}', { noun: mrNoun(it) }) : d.state !== 'open' ? (d.state === 'merged' ? t('This {noun} is merged', { noun: mrNoun(it) }) : d.state === 'closed' ? t('This {noun} is closed', { noun: mrNoun(it) }) : t('This {noun} is {state}', { noun: mrNoun(it), state: d.state })) : t('Approve and merge are in the box under the description')),
+      h('span', { class: 'dim grow' }, d.state === 'open' && readOnlyMr(it) ? '' : own ? t('Your own {noun}', { noun: mrNoun(it) }) : d.state !== 'open' ? (d.state === 'merged' ? t('This {noun} is merged', { noun: mrNoun(it) }) : d.state === 'closed' ? t('This {noun} is closed', { noun: mrNoun(it) }) : t('This {noun} is {state}', { noun: mrNoun(it), state: d.state })) : t('Approve and merge are in the box under the description')),
       h('button', { class: 'btn', title: t('AI explains what this changes and why, in plain words'), onClick: () => explainSheet({ item: it }) }, icon('wand', 12), t('Explain')),
       h('button', { class: 'btn', onClick: () => aiReviewModal(it) }, icon('wand', 12), t('AI review')),
-      d.state === 'open' && h('button', { class: 'btn', onClick: () => reviewDialog(it, 'comment') }, icon('edit', 12), t('Comment')),
-      d.state === 'open' && !own && h('button', { class: 'btn', onClick: () => reviewDialog(it, 'changes') }, icon('x', 12), t('Request changes'))
+      d.state === 'open' && !readOnlyMr(it) && h('button', { class: 'btn', onClick: () => reviewDialog(it, 'comment') }, icon('edit', 12), t('Comment')),
+      d.state === 'open' && !own && !readOnlyMr(it) && h('button', { class: 'btn', onClick: () => reviewDialog(it, 'changes') }, icon('x', 12), t('Request changes'))
     )
     append(clear(body), [heading(), tabs, pane, bar])
     lock()
@@ -12553,7 +12561,7 @@ async function reviewDiffSheet(it, { file } = {}) {
     keep,
     openIn,
     whole,
-    onLine: async ({ path: file, side, line, text }) => {
+    onLine: readOnlyMr(it) ? undefined : async ({ path: file, side, line, text }) => {
       const r = await dialog({ title: t('Comment on {file}:{line}', { file: basename(file), line }), message: text.slice(0, 200), fields: [{ key: 'body', label: t('Comment'), type: 'textarea' }], ok: t('Comment') })
       if (!r?.body.trim()) return
       try {
@@ -12711,7 +12719,7 @@ const mrDesc = (it, kind, extra = {}) => ({
   label: `${mrRef(it)}${kind === 'mrDiff' ? ' diff' : ''} ${it.title || ''}`.trim().slice(0, 40)
 })
 const itemFrom = ({ kind, file, ...it }) => it
-const mrValid = (d) => ['gitlab', 'github', 'bitbucket'].includes(d.provider) && Number.isInteger(+d.number) && +d.number > 0 && typeof d.url === 'string' && (d.provider !== 'gitlab' || +d.projectId > 0)
+const mrValid = (d) => ['gitlab', 'github', 'bitbucket', 'azure'].includes(d.provider) && Number.isInteger(+d.number) && +d.number > 0 && typeof d.url === 'string' && (d.provider !== 'gitlab' || +d.projectId > 0)
 /** The local checkout of a request's project (the panel's repository first), or null. */
 const checkoutOf = (it) => request('reviews.checkout', { provider: it.provider, host: it.host, repo: it.repo, local: state.repo }, 30000).then((r) => r?.path || null, () => null)
 /** "This … could not be loaded", per view kind. */

@@ -1,7 +1,7 @@
 # Git Control for Orca
 
 A Git client inside Orca: the commit graph, commits, branches, stashes, merge requests and pipelines for
-GitHub and GitLab (and pull requests on Bitbucket Cloud), in one editor tab and a sidebar panel, for projects on your computer and on your SSH
+GitHub and GitLab (and pull requests on Bitbucket Cloud, read only on Azure DevOps), in one editor tab and a sidebar panel, for projects on your computer and on your SSH
 servers. It runs your installed `git` and signs in with
 the Git login you already have (or `gh` / `glab` when they are set up), so there are no tokens to create.
 
@@ -113,6 +113,16 @@ If Git already keeps a login that cannot read pull requests (Git Credential Mana
 Connect card says so and **Replace the saved login** swaps it for your user name and an API token in a terminal
 (with Git Credential Manager it also sets `credential.https://bitbucket.org.provider generic`, so it asks for
 them instead of signing in with the browser). A self-hosted Bitbucket (Server / Data Center) is not supported.
+
+### Azure DevOps
+Repositories on `dev.azure.com` (and `*.visualstudio.com`) show their pull requests in **MR / PR**, read only so far:
+the open ones of the Azure DevOps repositories open in Orca, plus those you opened or were asked to review anywhere in
+the same organizations, with description, votes, comments, commits and changes. Voting, commenting, merging and
+pipelines are not there yet; **Create PR** opens the web form with both branches filled in.
+
+Git Control signs in with the [Azure CLI](https://learn.microsoft.com/cli/azure/): run `az login` once, with the account
+that can open the organization. Requests asked of a group you are in are listed only when their repository is open in
+Orca. Azure DevOps Server (self-hosted) is not supported.
 
 ### Merge and resolve conflicts
 Right-click any branch or tag label in the graph (or a tag in the sidebar): the first item merges that one into
@@ -295,9 +305,10 @@ Each language is one file, `panel/locales/<language>.json`, mapping the English 
 
 ## Privacy
 
-Git Control runs `git`, and `gh` / `glab` when present, on your machine (and `git` on your SSH hosts,
+Git Control runs `git`, and `gh` / `glab` / `az` when present, on your machine (and `git` on your SSH hosts,
 over your own ssh). It talks only to your own
-GitHub, GitLab or Bitbucket hosts (`api.bitbucket.org` for Bitbucket Cloud), with the login Git already uses; the token is never shown, logged or sent
+GitHub, GitLab, Bitbucket or Azure DevOps hosts (`api.bitbucket.org` for Bitbucket Cloud), with the login Git already uses
+(the Azure CLI's for Azure DevOps); the token is never shown, logged or sent
 anywhere else. When a host redirects a request to another address, the login goes only to the host it belongs
 to, never along with the redirect and never from https down to http. A host whose remote uses `http://` gets the
 login only after you allow it for that server (one button where its merge requests or pipelines would show; take
@@ -336,6 +347,7 @@ node sidebar.mjs <plugin folder> <shots folder>   # the right-sidebar panel at s
 node detach.mjs <plugin folder> <shots folder>    # Detach: each view in its own tab, current, acting on its own item
 node worker-api.mjs github|gitlab|bitbucket       # merge requests, reviews and CI through the Git login
 node bitbucket.mjs <plugin folder> <shots folder> # Bitbucket Cloud end to end: sign-in, list, approve, Pipelines, new PR
+node azure.mjs <plugin folder> <shots folder>     # Azure DevOps end to end: sign-in through a fake az, list, detail, diff, read only
 node bitbucket-login.mjs                          # "Save it in Git" / "Replace the saved login" run in real shells
 node bitbucket-live.mjs <plugin folder> <shots folder> # the real api.bitbucket.org, read only, on a public repository (no account)
 node merge-queue.mjs                              # Approve & merge on several: one at a time per project
@@ -355,7 +367,7 @@ node promo.mjs <plugin folder>                    # marketplace posters from ass
 
 ```
 orca-plugin.json   manifest (trusted-worker: the worker runs git)
-worker/main.mjs    git, GitHub, GitLab and Bitbucket Cloud operations, exposed to the panel
+worker/main.mjs    git, GitHub, GitLab, Bitbucket Cloud and Azure DevOps operations, exposed to the panel
 worker/hosts.mjs   where git runs: this machine, or an SSH host (ssh://host/path locators)
 panel/             tab.html (editor tab), index.html (sidebar panel), style.css, app.js
 tools/build.mjs    packs each page into one self-contained file

@@ -1495,7 +1495,7 @@ async function stashTarget(repo, a) {
 
 /** Run any program, by its full path (spawnProgram); resolves { code, stdout, stderr }; code -1 when it cannot start. */
 // Tests start a stand-in for gh and glab instead (the name shown to people stays gh or glab)
-const TOOL_BINS = { gh: process.env.GIT_CONTROL_GH_BIN || 'gh', glab: process.env.GIT_CONTROL_GLAB_BIN || 'glab' }
+const TOOL_BINS = { gh: process.env.GIT_CONTROL_GH_BIN || 'gh', glab: process.env.GIT_CONTROL_GLAB_BIN || 'glab', az: process.env.GIT_CONTROL_AZ_BIN || 'az' }
 /**
  * `glab api --hostname` refuses a host with a port (gitlab.example.com:8081: "invalid hostname"), while
  * glab takes the same host from GITLAB_HOST. So a host with a port goes to `glab api` that way instead.
@@ -2216,8 +2216,8 @@ async function aiResolve(orca, repo, agent) {
 
 // ---------- merge requests (GitHub pull requests, GitLab merge requests, Bitbucket Cloud pull requests) ----------
 
-const FORGES = ['github', 'gitlab', 'bitbucket']
-const forgeName = (kind) => ({ github: 'GitHub', gitlab: 'GitLab', bitbucket: 'Bitbucket' })[kind] || 'GitLab'
+const FORGES = ['github', 'gitlab', 'bitbucket', 'azure']
+const forgeName = (kind) => ({ github: 'GitHub', gitlab: 'GitLab', bitbucket: 'Bitbucket', azure: 'Azure DevOps' })[kind] || 'GitLab'
 
 /**
  * Where a remote lives: host (with the port of an http(s) URL), project path (GitLab subgroups
@@ -2243,6 +2243,13 @@ export function parseRemote(url) {
   if (p.split('/').some((x) => x === '.' || x === '..')) return null
   const host = port ? `${hostname}:${port}` : hostname
   const forced = process.env.GITX_API_KIND // tests only
+  // Azure DevOps Services only: a self-hosted Azure DevOps Server has other addresses and another sign-in
+  if (forced === 'azure' || (!forced && isAzureHost(hostname))) {
+    const repo = azureRemote(hostname, p)
+    if (!repo) return null
+    const at = forced ? { host, hostname, protocol } : { host: 'dev.azure.com', hostname: 'dev.azure.com', protocol: 'https' }
+    return { ...at, path: repo, kind: 'azure', web: azWeb(`${at.protocol}://${at.host}`, repo) }
+  }
   // Bitbucket Cloud only: a self-hosted Bitbucket (Server / Data Center) has another API
   const kind = FORGES.includes(forced) ? forced : /github/i.test(hostname) ? 'github' : /^bitbucket\.org$/i.test(hostname) ? 'bitbucket' : 'gitlab' // self-hosted GitLab is the common case
   return { host, hostname, path: p, kind, protocol, web: `${protocol}://${host}/${p}` }
@@ -2253,13 +2260,15 @@ const toolOk = (bin, args, env) => runProc(bin, args, { timeout: 15_000, env }).
 const toolMemo = new Map()
 const slow = (key, fn, ms = 60_000) => cached(toolMemo, key, ms, fn)
 // Bitbucket has no CLI like gh / glab: only the saved Git login (an API token or app password) reaches it
-const cliFor = (kind) => (kind === 'github' ? 'gh' : kind === 'bitbucket' ? null : 'glab')
+const CLIS = { github: 'gh', gitlab: 'glab', bitbucket: null, azure: 'az' }
+const cliFor = (kind) => (kind in CLIS ? CLIS[kind] : 'glab')
 /** What to set up for a service, in words: its CLI, or for Bitbucket a token Git keeps. */
 const setupName = (kind) => cliFor(kind) || 'a Bitbucket API token'
-const installed = (bin) => (bin ? slow('v|' + bin, () => toolOk(bin, ['--version'])) : Promise.resolve(false))
+// az is only looked for: `az --version` takes seconds and asks the network for updates
+const installed = (bin) => (!bin ? Promise.resolve(false) : bin === 'az' ? Promise.resolve(!!azBin()) : slow('v|' + bin, () => toolOk(bin, ['--version'])))
 const canInstall = () => (process.platform === 'win32' ? slow('winget', () => toolOk('winget', ['--version'])) : Promise.resolve(false))
 const cliSignedIn = (kind, host) =>
-  cliFor(kind) ? slow(`auth|${kind}|${host}`, async () => (await installed(cliFor(kind))) && toolOk(cliFor(kind), ['auth', 'status', '--hostname', host])) : Promise.resolve(false)
+  kind === 'azure' ? installed('az').then((i) => i && azToken()).then(Boolean) : cliFor(kind) ? slow(`auth|${kind}|${host}`, async () => (await installed(cliFor(kind))) && toolOk(cliFor(kind), ['auth', 'status', '--hostname', host])) : Promise.resolve(false)
 
 /**
  * The service of a remote. A host named neither github nor gitlab is GitHub Enterprise when
@@ -2270,6 +2279,7 @@ async function remoteWhere(repo, remote) {
   const where = parseRemote(remote === 'origin' && facts.origin ? facts.origin : (await git(repo, ['remote', 'get-url', remote])).trim())
   if (!where) return null
   const set = facts.provider
+  if (where.kind === 'azure' || set === 'azure') return where // known by its address only: its sign-in goes nowhere else
   if (FORGES.includes(set)) where.kind = set
   else if (!process.env.GITX_API_KIND && !/github|gitlab|bitbucket/i.test(where.hostname) && (await cliSignedIn('github', where.host))) where.kind = 'github'
   return where
@@ -2374,7 +2384,8 @@ function gitCredential(where, cwd) {
   return p
 }
 // A saved login is a login Git has, that may also be sent to this server now (httpBlock)
-const hasGitLogin = async (where, cwd) => !(await httpBlock(where)) && (await gitCredential(where, cwd).then((c) => !!c, () => false))
+// Azure DevOps: signed in to with the Azure CLI, not with Git's login
+const hasGitLogin = async (where, cwd) => where.kind !== 'azure' && !(await httpBlock(where)) && (await gitCredential(where, cwd).then((c) => !!c, () => false))
 
 // ---------- a saved login over http ----------
 
@@ -2387,7 +2398,7 @@ export const httpServer = (where) => `${String(where.hostname).toLowerCase()}:${
 /** A name that means "this machine": localhost, a .localhost name, 127.x.x.x. */
 export const isLoopback = (name) => /^(localhost|[\w.-]+\.localhost|127(\.\d{1,3}){3})\.?$/i.test(String(name))
 /** Whether requests for this remote go over http: Bitbucket Cloud's and github.com's APIs are https whatever the remote says (apiBase). */
-const overHttp = (where) => where.protocol === 'http' && where.kind !== 'bitbucket' && !(where.kind === 'github' && where.hostname === 'github.com')
+const overHttp = (where) => where.protocol === 'http' && where.kind !== 'bitbucket' && where.kind !== 'azure' && !(where.kind === 'github' && where.hostname === 'github.com')
 /**
  * Why the saved Git login is not sent to this server now, or null. Over https always sent. Over http only once
  * the person allowed this server (its name and port), or to this machine itself for a repository on this machine.
@@ -2434,6 +2445,7 @@ function apiBase(where) {
   if (process.env.GITX_API_BASE) return process.env.GITX_API_BASE.replace(/\/+$/, '') // tests only
   if (where.kind === 'github') return where.hostname === 'github.com' ? 'https://api.github.com' : `${where.protocol}://${where.host}/api/v3`
   if (where.kind === 'bitbucket') return 'https://api.bitbucket.org/2.0'
+  if (where.kind === 'azure') return 'https://dev.azure.com'
   return `${where.protocol}://${where.host}/api/v4`
 }
 
@@ -2452,7 +2464,7 @@ async function loadFacts() {
   for (const [k, v] of Object.entries(f?.auth || {})) if ((v === 'pat' || v === 'bearer') && !authStyle.has(k)) authStyle.set(k, v)
   for (const [k, v] of Object.entries(f?.users || {})) if (text(v) && !gitlabUsers.has(k)) gitlabUsers.set(k, v)
 }
-const bbHold = new Map() // Bitbucket host → when its rate limit lifts (ms)
+const bbHold = new Map() // Bitbucket or Azure DevOps host → when its rate limit lifts (ms)
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308])
 /**
@@ -2484,9 +2496,10 @@ export async function fetchWithLogin(url, init, auth) {
 
 /** Send one authenticated REST request to GitHub, GitLab or Bitbucket with the saved Git login. */
 async function forgeFetch(where, method, apiPath, { body, accept, cwd } = {}) {
-  // Bitbucket said "too many requests": every call waits until it lifts instead of making it worse
+  // Bitbucket or Azure DevOps said "too many requests": every call waits until it lifts instead of making it worse
   const hold = bbHold.get(where.host)
   if (hold && hold > Date.now()) throw Object.assign(new GitError(`${where.host} rate limit reached (HTTP 429); it lifts at ${new Date(hold).toLocaleTimeString()}`), { status: 429, resetAt: hold })
+  if (where.kind === 'azure') return azureFetch(where, method, apiPath, accept)
   const blocked = await httpBlock(where)
   if (blocked) throw httpError(blocked)
   const cred = await gitCredential(where, cwd)
@@ -2527,11 +2540,12 @@ function forgeError(where, res, text) {
     json = text ? JSON.parse(text) : null
   } catch {}
   // GitHub's rate limit (403 or 429): not a login problem; say when it lifts
-  if ((res.status === 403 || res.status === 429) && (RATE_LIMIT.test(json?.message || '') || res.headers.get('x-ratelimit-remaining') === '0' || (res.status === 429 && where.kind === 'bitbucket'))) {
+  if ((res.status === 403 || res.status === 429) && (RATE_LIMIT.test(json?.message || '') || res.headers.get('x-ratelimit-remaining') === '0' || (res.status === 429 && ['bitbucket', 'azure'].includes(where.kind)))) {
     let reset = +res.headers.get('x-ratelimit-reset') * 1000 || (+res.headers.get('retry-after') ? Date.now() + +res.headers.get('retry-after') * 1000 : 0)
-    if (where.kind === 'bitbucket') bbHold.set(where.host, (reset ||= Date.now() + 60_000))
+    if (where.kind === 'bitbucket' || where.kind === 'azure') bbHold.set(where.host, (reset ||= Date.now() + 60_000))
     return Object.assign(new GitError(`${where.host} rate limit reached (HTTP ${res.status})${reset ? `; it lifts at ${new Date(reset).toLocaleTimeString()}` : ''}`), { status: res.status, resetAt: reset || null })
   }
+  if (where.kind === 'azure' && res.status === 403) return Object.assign(new GitError(`${where.host}: ${json?.message || 'your account may not read this (HTTP 403)'}`), { status: 403 })
   if (res.status === 401 || res.status === 403) {
     if (res.status === 401) credCache.delete(hostKey(`${where.protocol}://${where.host}`))
     const detail = json?.message || json?.error_description || json?.error?.message || (typeof json?.error === 'string' ? json.error : '') || ''
@@ -2685,8 +2699,8 @@ async function mrTemplate(repo, kind, { targetRef, where } = {}) {
       if (proj?.merge_requests_template?.trim()) return proj.merge_requests_template.trim()
     }
   }
-  const dirs = kind === 'github' ? ['.github', '', 'docs'] : ['.gitlab/merge_request_templates']
-  const want = kind === 'github' ? /^pull_request_template\.md$/i : /^default\.md$/i
+  const dirs = kind === 'github' ? ['.github', '', 'docs'] : kind === 'azure' ? ['.azuredevops', '.vsts', 'docs', ''] : ['.gitlab/merge_request_templates']
+  const want = kind === 'github' || kind === 'azure' ? /^pull_request_template\.md$/i : /^default\.md$/i
   const readFrom = async (ref) => {
     for (const d of dirs) {
       const names = (await git(repo, ['ls-tree', '--name-only', `${ref}:${d}`], { okCodes: [0, 128] }).catch(() => '')).split('\n').filter(Boolean)
@@ -2808,7 +2822,7 @@ async function mrInfo(repo, target, source, { defaultTarget } = {}) {
   const [inst, signedIn, gitLogin, install, http] = await toolsP
   // via: how "Create now" will create it: 'cli' (gh/glab), 'git' (the saved Git login), or null (web page only)
   // Bitbucket: no CLI to install; its "sign in" step saves a token in Git (cli names what to set up)
-  const tools = { cli: setupName(where.kind), installed: cli ? inst : true, signedIn, gitLogin, canInstall: cli ? install : false, via: signedIn ? 'cli' : gitLogin ? 'git' : null, ...(http && !signedIn ? { http } : {}) }
+  const tools = { cli: setupName(where.kind), installed: cli ? inst : true, signedIn, gitLogin, canInstall: cli ? install : false, via: where.kind === 'azure' ? null : signedIn ? 'cli' : gitLogin ? 'git' : null, ...(http && !signedIn ? { http } : {}) }
   return { source: branch, sourceRef, oid, target: targetName, ...(targetRef === null ? { targetRef } : {}), remote, upstream: upstream || null, needsPush: hasLocal && (!upstream || ahead > 0), setUpstream: dest.setUpstream, reverse, ...where, commits, defaults, tools, defaultBranch, remoteSource, targets }
 }
 
@@ -2817,7 +2831,8 @@ function mrWebUrl(info, { title, body, assignees = [], reviewers = [], removeSou
   const seg = (b) => encodeURIComponent(b).replace(/%2F/g, '/') // branch names keep their slashes in a path
   // pairs, so a key can repeat (GitLab's assignee_ids[])
   const q = (pairs) => pairs.filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')
-  // Bitbucket's form takes the branches only
+  // Azure DevOps' and Bitbucket's forms take the branches only
+  if (info.kind === 'azure') return `${info.web}/pullrequestcreate?${q([['sourceRef', info.remoteSource], ['targetRef', info.target]])}`
   if (info.kind === 'bitbucket') return `${info.web}/pull-requests/new?${q([['source', info.remoteSource], ['dest', info.target]])}`
   if (info.kind === 'github')
     // GitHub's compare page takes assignees but not reviewers
@@ -2860,7 +2875,7 @@ const projectPath = (p) => encodeURIComponent(p) // GitLab: group/sub/project �
 
 /** One REST call through gh/glab (`via: 'cli'`) or the saved Git login. */
 async function forgeCall(w, via, method, apiPath, body, cwd) {
-  if (via === 'cli') {
+  if (via === 'cli' && w.kind !== 'azure') {
     const bin = w.kind === 'github' ? 'gh' : 'glab'
     const args = ['api', '--hostname', w.host, '-X', method, apiPath.replace(/^\//, '')]
     if (body) args.push('-H', 'Content-Type: application/json', '--input', '-')
@@ -2878,7 +2893,7 @@ async function mrPeople(repo, { query = '' } = {}) {
   if (!remote) throw new GitError('This repository has no remote')
   const w = await remoteWhere(repo, remote)
   if (!w) throw new GitError('Could not tell where the remote is hosted')
-  const via = await viaFor(w, repo)
+  const via = w.kind === 'azure' ? null : await viaFor(w, repo)
   if (!via) return { people: [], me: null, via: null, kind: w.kind, defaults: {} }
   const q = String(query).slice(0, 60)
   if (w.kind === 'bitbucket') {
@@ -2969,6 +2984,7 @@ async function pipeTarget(repo, project) {
   const w = await remoteWhere(repo, remote)
   if (!w) throw new GitError(project ? 'The original project cannot be reached' : 'Could not tell where the remote is hosted')
   if (project && (project.provider !== w.kind || project.host !== w.host || project.path !== w.path)) throw new GitError('The original project cannot be reached')
+  if (w.kind === 'azure') throw new GitError('Pipelines on Azure DevOps are not shown here yet: use the web page')
   const via = await viaFor(w, repo)
   const notice = !via && (await httpNotice(w, repo))
   if (notice) throw httpError(notice)
@@ -3242,6 +3258,18 @@ async function defaultBranchOf(repo, remote) {
  */
 async function openMrsFor(repo, where, via, source, { target } = {}) {
   const enc = encodeURIComponent
+  if (where.kind === 'azure') {
+    const org = where.path.split('/')[0]
+    const ref = (b) => enc(`refs/heads/${b}`)
+    const [list, me] = await Promise.all([
+      azValues(where, `${azRepoApi(where.path)}/pullrequests?searchCriteria.status=active&searchCriteria.sourceRefName=${ref(source)}${target ? `&searchCriteria.targetRefName=${ref(target)}` : ''}&$top=100`),
+      Promise.race([azureUser(where, org).catch(() => null), sleep(3000).then(() => null)])
+    ])
+    return list
+      .filter((p) => !p.forkSource)
+      .map((p) => ({ ...azureItem(where, via, org, me)(p), roles: me && p.createdBy?.id === me.id ? ['repo', 'mine'] : ['repo'] }))
+      .sort((a, b) => b.created - a.created)
+  }
   const get = (p) => forgeCall(where, via, 'GET', p, undefined, repo)
   const bb = (v) => String(v).replace(/["\\]/g, '\\$&') // inside a Bitbucket query string
   // shortcut: first page only (100, Bitbucket 50) of one source branch's open merge requests, follow the next link if a repository ever exceeds it
@@ -3460,6 +3488,8 @@ function setupCommand(step, host) {
   const commands = {
     'glab-install': 'winget install --id GLab.GLab -e --accept-package-agreements --accept-source-agreements',
     'glab-login': `glab auth login --hostname ${host}`,
+    'az-install': 'winget install --id Microsoft.AzureCLI -e --accept-package-agreements --accept-source-agreements',
+    'az-login': 'az login --allow-no-subscriptions',
     'gh-install': 'winget install --id GitHub.cli -e --accept-package-agreements --accept-source-agreements',
     'gh-login': `gh auth login --hostname ${host} --web --git-protocol https`,
     'bb-login': () => bitbucketLoginCommand(host),
@@ -3478,6 +3508,7 @@ async function runSetup(orca, repo, step, host, title) {
   if (!ws && scanFailed) throw new GitError(WORKSPACES_UNAVAILABLE)
   toolMemo.clear() // signed in or installed afterwards: look again
   forgetPrograms()
+  forgetAzLogin()
   credCache.clear()
   await factsReady
   authStyle.clear()
@@ -3490,7 +3521,7 @@ async function runSetup(orca, repo, step, host, title) {
 /** Set up one-click merge requests in an Orca terminal, where any prompt (a browser sign-in, a token) is visible. */
 async function mrSetup(orca, repo, { step }) {
   const info = await mrInfo(repo, 'HEAD').catch(() => null)
-  const host = info?.host || (/^gh-/.test(step) ? 'github.com' : /^bb-/.test(step) ? 'bitbucket.org' : 'gitlab.com')
+  const host = info?.host || (/^gh-/.test(step) ? 'github.com' : /^bb-/.test(step) ? 'bitbucket.org' : /^az-/.test(step) ? 'dev.azure.com' : 'gitlab.com')
   return runSetup(orca, repo, step, host, 'Merge request setup')
 }
 
@@ -3795,6 +3826,321 @@ async function gitlabInbox(h, where, via, { page = 1, mergedOnly = false, merged
   const list = collect([[rev, 'review'], [asg, 'assigned'], [mine, 'mine'], [repo, 'repo'], [dRev, 'review'], [dAsg, 'assigned'], [dMine, 'mine'], [dRepo, 'repo'], [recent[0], 'review'], [recent[1], 'assigned'], [recent[2], 'mine'], ...othersLists.map((l) => [l, 'repo'])], gitlabItem(h, via, me.username))
   for (const it of list) if (it.state === 'merged' && it.mergedAt && Date.now() / 1000 - it.mergedAt < 12 * 3600) it.recent = true
   return Object.assign(withMore(more || othersMore, list), { mergedTotal })
+}
+
+// ---------- Azure DevOps Services (pull requests through dev.azure.com with the Azure CLI's sign-in; read only) ----------
+
+const AZURE_READ_ONLY = 'Git Control only reads pull requests on Azure DevOps so far: use the web page for this'
+const AZ_PATH = /^[^/]+\/[^/]+\/[^/]+$/ // organization/project/repository, as written in names (a project may hold spaces)
+/**
+ * Any address form of an Azure DevOps Services repository as { path, web }, or null: https and ssh, the older
+ * <organization>.visualstudio.com, and the short form without a project (it has the repository's name).
+ */
+function azureRemote(hostname, rawPath) {
+  let parts
+  try {
+    parts = rawPath.split('/').filter(Boolean).map(decodeURIComponent)
+  } catch {
+    return null
+  }
+  if (/^(ssh\.dev\.azure\.com|vs-ssh\.visualstudio\.com)$/i.test(hostname)) {
+    if (parts.shift() !== 'v3') return null
+  } else {
+    const legacy = /^([\w-]+)\.visualstudio\.com$/i.exec(hostname)
+    if (legacy) parts = [legacy[1], ...parts.filter((x, i) => i || x.toLowerCase() !== 'defaultcollection')]
+    const at = parts.indexOf('_git')
+    if (at < 1 || at > 2) return null
+    const repo = parts[at + 1]
+    parts = [parts[0], at === 2 ? parts[1] : repo, repo, ...parts.slice(at + 2)]
+  }
+  if (parts.length !== 3 || parts.some((x) => !x || x === '.' || x === '..' || /[/\\\x00-\x1f]/.test(x))) return null
+  return parts.join('/')
+}
+const isAzureHost = (hostname) => /^(ssh\.)?dev\.azure\.com$|^[\w-]+\.visualstudio\.com$/i.test(hostname)
+const azWeb = (origin, p) => {
+  const [org, project, repo] = p.split('/').map(encodeURIComponent)
+  return `${origin}/${org}/${project}/_git/${repo}`
+}
+
+const AZ_RESOURCE = '499b84ac-1321-427f-aa17-267ca6975798' // Azure DevOps, the same in every tenant
+/** The Azure CLI by its full path, also where its installers put it: Orca's worker may have a shorter PATH than a terminal. */
+function azBin() {
+  if (TOOL_BINS.az !== 'az') return TOOL_BINS.az
+  const dirs =
+    process.platform === 'win32'
+      ? [process.env.ProgramFiles || 'C:\\Program Files', process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)'].map((d) => path.join(d, 'Microsoft SDKs', 'Azure', 'CLI2', 'wbin'))
+      : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']
+  return programPath('az', withEnv()) || findProgram('az', { dirs })
+}
+let azLogin = null // { until, p }
+const forgetAzLogin = () => (azLogin = null)
+/** The Azure CLI's token for Azure DevOps, or null when it is not there or not signed in. Never logged or sent to the panel. */
+function azToken() {
+  if (azLogin && Date.now() < azLogin.until) return azLogin.p
+  const entry = { until: Date.now() + 60_000 }
+  entry.p = runProc(azBin() || 'az', ['account', 'get-access-token', '--resource', AZ_RESOURCE, '--output', 'json'], { timeout: 45_000 }).then((r) => {
+    const v = r.code === 0 ? jsonOf(r) : null
+    // a refusal is asked again soon: the person may be signing in right now
+    entry.until = v?.accessToken ? Math.max(Date.now() + 60_000, Math.min(v.expires_on * 1000 - 5 * 60_000 || 0, Date.now() + 30 * 60_000)) : Date.now() + 10_000
+    return v?.accessToken || null
+  })
+  azLogin = entry
+  return entry.p
+}
+
+/** One read from Azure DevOps. A refused token answers with a redirect to a sign-in page (or that page with 203), not 401. */
+async function azureFetch(where, method, apiPath, accept) {
+  if (method !== 'GET') throw new GitError(AZURE_READ_ONLY)
+  const token = await azToken()
+  if (!token) throw new GitError(`Sign in to ${where.host} first: az login`)
+  const sep = apiPath.includes('?') ? '&' : '?'
+  const url = apiBase(where) + apiPath + (/[?&]api-version=/.test(apiPath) ? '' : `${sep}api-version=7.1`)
+  let res
+  try {
+    res = await fetch(url, { headers: { Accept: accept || 'application/json', 'User-Agent': 'git-control', Authorization: `Bearer ${token}` }, redirect: 'manual', signal: AbortSignal.timeout(60_000) })
+  } catch (e) {
+    throw new GitError(`${where.host} could not be reached: ${e.cause?.message || e.message}`)
+  }
+  if (REDIRECTS.has(res.status) || res.status === 203 || res.status === 401) {
+    res.body?.cancel().catch(() => {})
+    forgetAzLogin()
+    throw Object.assign(new GitError(`${where.host} did not accept the Azure CLI's sign-in. Run az login with the account that can open this organization.`), { status: 401, data: { kind: 'git-login-denied', status: 401 } })
+  }
+  return res
+}
+
+const azGet = (w, apiPath) => forgeApi(w, 'GET', apiPath)
+const azRepoApi = (p) => {
+  const [org, project, repo] = p.split('/').map(encodeURIComponent)
+  return `/${org}/${project}/_apis/git/repositories/${repo}`
+}
+async function azValues(w, apiPath) {
+  const r = await azGet(w, apiPath)
+  if (!Array.isArray(r?.value)) throw new GitError(`${w.host} answered without a list`)
+  return r.value
+}
+const azBranch = (ref) => String(ref || '').replace(/^refs\/heads\//, '')
+const azWho = (u) => u?.displayName || u?.uniqueName || ''
+const azState = (s) => (s === 'completed' ? 'merged' : s === 'active' ? 'open' : 'closed') // abandoned
+const azTime = (s) => (s ? Date.parse(s) / 1000 : 0)
+
+const azMe = new Map() // organization + token → the signed-in account (its id is another one in each organization)
+async function azureUser(w, org) {
+  const token = await azToken()
+  return cached(azMe, `${apiBase(w)}|${org}|${createHash('sha1').update(String(token)).digest('hex')}`, 60 * 60_000, async () => {
+    const u = (await azGet(w, `/${encodeURIComponent(org)}/_apis/connectionData?api-version=7.1-preview.1`))?.authenticatedUser
+    if (!u?.id) throw new GitError(`could not tell who is signed in to ${w.host}`)
+    return { id: u.id, name: u.providerDisplayName || '', account: u.properties?.Account?.$value || u.id }
+  })
+}
+/** Me, as the panel compares it with the author's name: only the author's id says whether it is mine, two people can share a name. */
+const azMeName = (me, author) => (!me ? '' : author?.id === me.id ? azWho(author) : me.name === azWho(author) ? me.account : me.name)
+
+/** Votes: 10 approved, 5 approved with suggestions, 0 none yet, -5 waiting for the author, -10 rejected. */
+function azVotes(pr, me) {
+  const reviewers = (pr.reviewers || []).filter((r) => !r.hasDeclined)
+  const state = (v) => (v > 0 ? 'approved' : v < 0 ? 'changes' : 'pending')
+  return {
+    people: reviewers.map((r) => ({ name: azWho(r), state: state(r.vote) })),
+    // a group's vote repeats the vote of its member
+    approved: reviewers.filter((r) => r.vote > 0 && !r.isContainer).map(azWho),
+    myApproved: !!me && reviewers.some((r) => r.id === me.id && r.vote > 0)
+  }
+}
+
+/** The item the pull request tab shows for one Azure DevOps pull request. `me` can differ by organization. */
+const azureItem = (h, via, org, me) => (p) => {
+  const v = azVotes(p, me)
+  const repo = `${org}/${p.repository?.project?.name}/${p.repository?.name}`
+  return {
+    state: azState(p.status),
+    mergedAt: p.status === 'completed' ? azTime(p.closedDate) : null,
+    provider: 'azure',
+    host: h.host,
+    protocol: h.protocol,
+    via,
+    me: azMeName(me, p.createdBy),
+    url: `${azWeb(`${h.protocol}://${h.host}`, repo)}/pullrequest/${p.pullRequestId}`,
+    number: p.pullRequestId,
+    title: p.title || '',
+    repo,
+    author: azWho(p.createdBy),
+    source: azBranch(p.sourceRefName),
+    target: azBranch(p.targetRefName),
+    updated: azTime(p.closedDate || p.creationDate), // the list says nothing about later changes
+    created: azTime(p.creationDate),
+    draft: !!p.isDraft,
+    labels: (p.labels || []).map((l) => l.name).filter(Boolean),
+    comments: null,
+    noReviewer: Array.isArray(p.reviewers) ? !p.reviewers.length : undefined,
+    myApproved: v.myApproved,
+    approvedCount: v.approved.length,
+    approvalsRequired: null
+  }
+}
+
+/**
+ * The open pull requests of this repository and of the other Azure DevOps repositories open in Orca, plus those
+ * I opened or was asked to review anywhere in their organizations. The All tab adds this repository's completed ones.
+ */
+async function azureInbox(h, where, via, { page = 1, mergedOnly = false, merged: merged_ = mergedOnly, others = [] } = {}) {
+  const here = where?.kind === 'azure' && where.host === h.host ? where.path : null
+  const repos = [...new Set([here, ...others.filter((o) => o.kind === 'azure' && o.host === h.host).map((o) => o.path)].filter(Boolean))].slice(0, 30)
+  const orgs = [...new Set(repos.map((r) => r.split('/')[0]))]
+  const failed = []
+  const soft = (p, what) => p.catch((e) => (failed.push({ what, e }), null))
+  const users = new Map(await pool(orgs, 4, async (org) => [org, await soft(azureUser(h, org), org)]))
+  const openUrl = (r) => `${azRepoApi(r)}/pullrequests?searchCriteria.status=active&$top=100`
+  const mergedUrl = (r) => `${azRepoApi(r)}/pullrequests?searchCriteria.status=completed&$top=${MERGED_PAGE}&$skip=${(page - 1) * MERGED_PAGE}`
+  const orgUrl = (org, who) => `/${encodeURIComponent(org)}/_apis/git/pullrequests?searchCriteria.status=active&searchCriteria.${who}=${users.get(org).id}&$top=100`
+  const asks = [
+    ...repos.map((r) => ({ org: r.split('/')[0], role: 'repo', url: mergedOnly ? mergedUrl(r) : openUrl(r), what: r })),
+    ...(here && merged_ && !mergedOnly ? [{ org: here.split('/')[0], role: 'repo', url: mergedUrl(here), what: here, merged: true }] : []),
+    ...(mergedOnly
+      ? []
+      : orgs
+          .filter((org) => users.get(org))
+          .flatMap((org) => [
+            { org, role: 'mine', url: orgUrl(org, 'creatorId'), what: org },
+            { org, role: 'review', url: orgUrl(org, 'reviewerId'), what: org }
+          ]))
+  ]
+  const answers = await pool(asks, 6, async (a) => ({ ...a, list: await soft(azValues(h, a.url), a.what) }))
+  if (asks.length && answers.every((a) => a.list === null)) throw failed[0].e
+  const items = new Map()
+  for (const a of answers) {
+    const me = users.get(a.org)
+    for (const p of a.list || []) {
+      const it = azureItem(h, via, a.org, me)(p)
+      const prev = items.get(it.url) || { ...it, roles: [] }
+      const roles = [a.role, me && p.createdBy?.id === me.id && 'mine', me && p.reviewers?.some((r) => r.id === me.id) && 'review']
+      for (const r of roles) if (r && !prev.roles.includes(r)) prev.roles.push(r)
+      items.set(it.url, prev)
+    }
+  }
+  const more = answers.some((a) => (mergedOnly || a.merged) && a.list?.length >= MERGED_PAGE)
+  return Object.assign(withMore(more, [...items.values()]), { warnings: [...new Set(failed.map((f) => `${f.what}: ${f.e.message}`))] })
+}
+
+const azPr = (w) => `${azRepoApi(w.path)}/pullRequests/${w.number}`
+/** The files the newest push of a pull request changes against its merge base, and the two commits. */
+async function azureChanges(w) {
+  const last = (await azValues(w, `${azPr(w)}/iterations`)).at(-1)
+  if (!last) return null
+  const files = []
+  let more = true
+  while (more && files.length < 4000) {
+    const r = await azGet(w, `${azPr(w)}/iterations/${last.id}/changes?$compareTo=0&$top=2000&$skip=${files.length}`)
+    const got = r?.changeEntries || []
+    files.push(...got)
+    more = got.length > 0 && !!r.nextSkip
+  }
+  return { head: last.sourceRefCommit?.commitId || '', base: last.commonRefCommit?.commitId || '', files: files.filter((c) => c.item?.gitObjectType !== 'tree' && !c.item?.isFolder), more }
+}
+
+/** One Azure DevOps pull request in full, in the shape of reviewDetail. */
+async function azureDetail(w, it) {
+  let meErr = null
+  const [pr, threads, commits, changes, me] = await Promise.all([
+    azGet(w, azPr(w)),
+    azValues(w, `${azPr(w)}/threads`).catch(() => null),
+    azValues(w, `${azPr(w)}/commits?$top=100`).catch(() => []),
+    azureChanges(w).catch(() => null),
+    azureUser(w, w.path.split('/')[0]).catch((e) => ((meErr = e), null))
+  ])
+  if (!pr) throw new GitError('could not read the pull request')
+  const v = azVotes(pr, me)
+  const open = pr.status === 'active'
+  return {
+    provider: 'azure',
+    title: pr.title || '',
+    body: pr.description || '',
+    state: azState(pr.status),
+    draft: !!pr.isDraft,
+    author: azWho(pr.createdBy),
+    created: azTime(pr.creationDate),
+    source: azBranch(pr.sourceRefName),
+    target: azBranch(pr.targetRefName),
+    headSha: changes?.head || pr.lastMergeSourceCommit?.commitId || '',
+    url: it.url,
+    labels: (pr.labels || []).map((l) => l.name).filter(Boolean),
+    assignees: [],
+    reviewers: v.people,
+    approvals: { given: v.approved.length, required: null, names: v.approved },
+    stats: { files: changes ? changes.files.length : null, add: null, del: null },
+    mergeable: null,
+    me: me ? azMeName(me, pr.createdBy) : it.me || '',
+    myApproved: v.myApproved,
+    canApprove: false,
+    approveBlock: null,
+    approveError: meErr ? meErr.message : null,
+    canUnapprove: false,
+    merge: { ready: false, canAuto: false, autoSet: false, reason: open ? AZURE_READ_ONLY : 'It is not open', ci: null, squash: false, removeSource: false },
+    commentsUnavailable: !threads,
+    comments: (threads || [])
+      .filter((th) => !th.isDeleted)
+      .flatMap((th) => {
+        const at = th.threadContext
+        return (th.comments || [])
+          .filter((c) => !c.isDeleted && c.commentType !== 'system' && String(c.content || '').trim())
+          .map((c) => ({ author: azWho(c.author), body: c.content, at: azTime(c.publishedDate), file: at?.filePath?.replace(/^\//, '') || null, line: at?.rightFileStart?.line ?? at?.leftFileStart?.line ?? null }))
+      })
+      .sort((a, b) => a.at - b.at),
+    commits: commits.map((c) => ({ sha: c.commitId, subject: String(c.comment || '').split('\n')[0], author: c.author?.name || '', at: azTime(c.author?.date) }))
+  }
+}
+
+const AZ_DIFF_FILES = 300
+const azDiffs = new Map() // pull request + its two commits → the diff
+/**
+ * Title, description and diff. Azure DevOps has no unified diff in its API, so the changed files' two versions
+ * go into a throwaway repository and Git compares them there: the person's own repository is not touched.
+ */
+async function azureMaterial(w) {
+  const [pr, ch] = await Promise.all([azGet(w, azPr(w)), azureChanges(w)])
+  if (!pr || !ch) throw new GitError('could not read the pull request')
+  if (azDiffs.size > 5) azDiffs.delete(azDiffs.keys().next().value)
+  const d = await cached(azDiffs, `${w.path}|${w.number}|${ch.base}|${ch.head}`, 5 * 60_000, () => azureDiff(w, ch))
+  return { title: pr.title || '', body: pr.description || '', source: azBranch(pr.sourceRefName), target: azBranch(pr.targetRefName), diff: d.diff, cut: d.cut, cutFiles: d.cutFiles, headSha: ch.head, headRepo: null }
+}
+async function azureDiff(w, { files, more }) {
+  const cutFiles = []
+  const name = (p) => String(p || '').replace(/^\//, '')
+  const versions = await pool(files.slice(0, AZ_DIFF_FILES), 8, async (c) => {
+    const kinds = String(c.changeType).split(',').map((x) => x.trim())
+    const now = name(c.item?.path || c.originalPath)
+    const before = name(c.originalPath || c.sourceServerItem || c.item?.path)
+    const newId = kinds.includes('delete') ? null : c.item?.objectId
+    const oldId = kinds.includes('add') ? null : c.item?.originalObjectId || (kinds.includes('delete') ? c.item?.objectId : null)
+    const read = (id) => (id ? forgeBytes(w, `${azRepoApi(w.path)}/blobs/${encodeURIComponent(id)}?$format=octetStream`, { accept: 'application/octet-stream', max: TEXT_MAX_BYTES }) : null)
+    const [a, b] = await Promise.all([read(oldId), read(newId)])
+    if (a?.tooLarge || b?.tooLarge) return cutFiles.push(now), null
+    return { before, now, a: a?.bytes, b: b?.bytes }
+  })
+  const sides = [versions.filter((v) => v?.a).map((v) => [v.before, v.a]), versions.filter((v) => v?.b).map((v) => [v.now, v.b])]
+  const parts = []
+  sides.forEach((side, i) => {
+    parts.push(`commit refs/heads/${i ? 'new' : 'old'}\ncommitter x <x> 0 +0000\ndata 0\n`)
+    for (const [p, bytes] of side) parts.push(`M 100644 inline ${quoteGitPath(p)}\ndata ${bytes.length}\n`, bytes, '\n')
+    parts.push('\n')
+  })
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'git-control-azure-'))
+  try {
+    return await onHost(null, async () => {
+      const run = async (args, opts) => {
+        const r = await runProc('git', args, { cwd: dir, timeout: 60_000, ...opts })
+        if (r.code !== 0 && !r.tooLarge) throw new GitError(`could not compare the files: ${/^fatal: .*/m.exec(r.stderr)?.[0] || String(r.stderr).trim()}`)
+        return r
+      }
+      await run(['init', '-q', '--bare'])
+      // nothing is checked out here, so names Windows cannot hold (a quote, a colon) are fine
+      await run(['-c', 'core.protectNTFS=false', 'fast-import', '--quiet'], { input: Buffer.concat(parts.map((x) => (typeof x === 'string' ? Buffer.from(x) : x))) })
+      const r = await run(['-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '-M', 'refs/heads/old', 'refs/heads/new'], { maxBytes: 16 * 1024 * 1024 })
+      return { diff: r.stdout, cut: more || files.length > AZ_DIFF_FILES || !!r.tooLarge, cutFiles }
+    })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 }
 
 // ---------- Bitbucket Cloud (pull requests through api.bitbucket.org with the saved Git login) ----------
@@ -4618,7 +4964,9 @@ async function readMergeRights(it, key) {
   {
     const { w, via } = await itemTarget(it)
     let value = null
-    if (w.kind === 'bitbucket') {
+    if (w.kind === 'azure') {
+      // nothing is merged on Azure DevOps from here yet: nothing to ask
+    } else if (w.kind === 'bitbucket') {
       const r = await forgeApi(w, 'GET', `/user/permissions/repositories?q=${encodeURIComponent(`repository.full_name="${w.path}"`)}`).catch(() => null)
       const perm = r?.values?.[0]?.permission
       value = r ? { push: perm === 'write' || perm === 'admin' } : null
@@ -4780,7 +5128,7 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
       .map((p) => {
         const via = p.via === 'git' ? 'git' : 'cli'
         const opt = { page: Math.max(1, Math.min(50, +page || 1)), mergedOnly: !!mergedOnly, merged: !!merged, others }
-        return ({ github: githubInbox, bitbucket: bitbucketInbox }[p.provider] || gitlabInbox)(p._h, where, via, opt).then(
+        return ({ github: githubInbox, bitbucket: bitbucketInbox, azure: azureInbox }[p.provider] || gitlabInbox)(p._h, where, via, opt).then(
           (list) => {
             items.push(...list)
             moreMerged ||= !!list.more
@@ -4790,7 +5138,7 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
           (e) => {
             // Bitbucket: the saved login cannot read pull requests: not signed in for this, so the
             // page shows how to replace the login instead of an error
-            if (p.provider === 'bitbucket' && e.data?.kind === 'git-login-denied') return Object.assign(p, { signedIn: false, via: null, problem: e.message })
+            if ((p.provider === 'bitbucket' || p.provider === 'azure') && e.data?.kind === 'git-login-denied') return Object.assign(p, { signedIn: false, via: null, problem: e.message })
             errors.push(`${p.host}: ${e.message}`)
           }
         )
@@ -4837,7 +5185,13 @@ async function itemTarget(it) {
   const host = String(it.host || (it.provider === 'github' ? 'github.com' : ''))
   if (!/^[\w.-]+(:\d+)?$/.test(host)) throw new GitError('bad host')
   const w = { kind: FORGES.includes(it.provider) ? it.provider : 'gitlab', host, hostname: host.replace(/:\d+$/, ''), protocol: it.protocol === 'http' ? 'http' : 'https', path: '' }
-  if (w.kind === 'bitbucket') {
+  if (w.kind === 'azure') {
+    const m = String(it.url).match(/^https?:\/\/([^/]+)\/([^?#]+)\/pullrequest\/(\d+)\/?$/)
+    const repo = m && m[1].toLowerCase() === host.toLowerCase() && azureRemote(w.hostname, m[2])
+    if (!repo) throw new GitError('not an Azure DevOps pull request link')
+    w.path = repo
+    w.number = +m[3]
+  } else if (w.kind === 'bitbucket') {
     const m = String(it.url).match(/^https?:\/\/([^/]+)\/([\w.-]+\/[\w.-]+)\/pull-requests\/(\d+)\/?$/)
     if (!m || m[1].toLowerCase() !== host.toLowerCase()) throw new GitError('not a Bitbucket pull request link')
     w.path = m[2]
@@ -4855,6 +5209,7 @@ async function itemTarget(it) {
   const via = await viaFor(w, undefined, it.via === 'git' ? 'git' : undefined)
   const notice = !via && (await httpNotice(w))
   if (notice) throw httpError(notice)
+  if (!via && w.kind === 'azure') throw new GitError(`Sign in to ${host} first: az login`)
   if (!via) throw new GitError(w.kind === 'bitbucket' ? `There is no saved Git login for ${host}: save your Bitbucket user name and an API token in Git` : `Neither ${cliFor(w.kind)} nor a saved Git login can reach ${host}`)
   return { w, via }
 }
@@ -4862,8 +5217,8 @@ const cliFail = (r, what) => new GitError((r.stderr || r.stdout).trim() || what)
 
 /** My approval and the approval count of one pull/merge request, for the list. */
 async function reviewApprovals(it) {
-  // Bitbucket: its list already said (from the participants)
-  if (it.provider === 'bitbucket') return it.approvedCount == null ? null : { myApproved: !!it.myApproved, approvedCount: it.approvedCount, approvalsRequired: null }
+  // Bitbucket and Azure DevOps: their lists already said (from the participants, the votes)
+  if (it.provider === 'bitbucket' || it.provider === 'azure') return it.approvedCount == null ? null : { myApproved: !!it.myApproved, approvedCount: it.approvedCount, approvalsRequired: null }
   const { w, via } = await itemTarget(it)
   if (w.kind === 'github') {
     const list = await forgeCall(w, via, 'GET', `/repos/${w.path}/pulls/${w.number}/reviews?per_page=100`)
@@ -4922,6 +5277,7 @@ function gitlabNote(n) {
 async function reviewAct(it) {
   listShared.clear() // an approval or a merge changes the list: the next one is read fresh
   const { action } = it
+  if (it.provider === 'azure') throw new GitError(AZURE_READ_ONLY)
   const text = String(it.body || '').trim()
   if (!['approve', 'unapprove', 'merge', 'changes', 'comment'].includes(action)) throw new GitError('unknown review action')
   if ((action === 'changes' || action === 'comment') && !text) throw new GitError('Write a comment first')
@@ -5017,6 +5373,7 @@ const laneOf = (it) => `${it.provider}|${it.host || ''}|${it.projectId ?? it.rep
 const jobView = (j) => ({ url: j.it.url, repo: j.it.repo, number: j.it.number, title: j.it.title, state: j.state, note: j.note, error: j.error || null, position: j.position ?? null, at: j.at })
 
 function queueMerges(items, { approve = true } = {}) {
+  if (items.some((it) => it.provider === 'azure')) throw new GitError(AZURE_READ_ONLY)
   for (const it of items) {
     const cur = mergeJobs.get(it.url)
     if (cur && !['merged', 'failed'].includes(cur.state)) continue // already queued
@@ -5123,6 +5480,7 @@ async function reviewDetail(it) {
   const { w, via } = await itemTarget(it)
   const t = (s) => (s ? Date.parse(s) / 1000 : 0)
   const soft = (p) => p.catch(() => null)
+  if (w.kind === 'azure') return azureDetail(w, it)
   if (w.kind === 'bitbucket') return bitbucketDetail(w, it)
   if (w.kind === 'github') {
     const get = (p) => forgeCall(w, via, 'GET', p)
@@ -5297,6 +5655,7 @@ function gitlabChangeDiff(c) {
 /** A pull/merge request's title, description and diff, from its service. */
 async function reviewMaterial(it) {
   const { w, via } = await itemTarget(it)
+  if (w.kind === 'azure') return azureMaterial(w)
   if (w.kind === 'bitbucket') {
     const base = bbPr(w.path, w.number)
     const [v, diff] = await Promise.all([forgeApi(w, 'GET', base), forgeApi(w, 'GET', `${base}/diff`, { accept: 'text/plain', raw: true })])
@@ -5346,6 +5705,8 @@ function validateForgeRepo(kind, repo) {
   if (kind === 'gitlab') {
     const ok = typeof repo === 'number' ? Number.isInteger(repo) && repo > 0 : typeof repo === 'string' && /^[1-9]\d*$/.test(repo)
     if (!ok) throw new GitError('invalid repository')
+  } else if (kind === 'azure') {
+    if (typeof repo !== 'string' || !AZ_PATH.test(repo) || repo.split('/').some((x) => x === '.' || x === '..')) throw new GitError('invalid repository')
   } else {
     if (typeof repo !== 'string') throw new GitError('invalid repository')
     const parts = repo.split('/')
@@ -5412,6 +5773,7 @@ async function forgeFileText(w, via, head, filePath) {
   const forkRepo = head.repo != null ? String(head.repo) : null
   const hasFork = !!forkRepo && (w.kind === 'gitlab' ? forkRepo !== baseRepo : forkRepo.toLowerCase() !== baseRepo.toLowerCase())
   const fetchFrom = async (repo) => {
+    if (w.kind === 'azure') return forgeBytes(w, `${azRepoApi(repo)}/items?path=${encodeURIComponent('/' + filePath)}&versionDescriptor.versionType=commit&versionDescriptor.version=${sha}&$format=octetStream`, { accept: 'application/octet-stream', max: TEXT_MAX_BYTES })
     if (w.kind === 'github') {
       const encPath = filePath.split('/').map(encodeURIComponent).join('/')
       const apiPath = `repos/${repo}/contents/${encPath}?ref=${sha}`
@@ -5683,7 +6045,7 @@ async function aiMrDescription(repo, { target, source, instructions }, agent) {
   if (!diff.trim() && !info.commits.length) throw new GitError(`${info.source} has no changes compared with ${info.target}`)
   if (diff.length > 80_000) diff = diff.slice(0, 80_000) + '\n… (diff truncated)'
   const prompt = [
-    `Write the title and description for a ${info.kind === 'github' ? 'GitHub pull request' : info.kind === 'bitbucket' ? 'Bitbucket pull request' : 'GitLab merge request'} from ${info.source} into ${info.target}.`,
+    `Write the title and description for a ${info.kind === 'github' ? 'GitHub pull request' : info.kind === 'bitbucket' ? 'Bitbucket pull request' : info.kind === 'azure' ? 'Azure DevOps pull request' : 'GitLab merge request'} from ${info.source} into ${info.target}.`,
     'Output format, exactly:',
     'Line 1: the title, under 72 characters, no prefix like "Title:".',
     'Line 2: empty.',
@@ -5739,7 +6101,7 @@ async function ciStatus(repo, { ref = 'HEAD' } = {}) {
   const sha = (await git(repo, ['rev-parse', '--verify', '-q', req(ref, 'ref')], { okCodes: [0, 1] })).trim()
   if (!sha) return { state: null }
   const where = await repoWhere(repo)
-  if (!where) return { state: null }
+  if (!where || where.kind === 'azure') return { state: null }
   return memo(`ci|${where.host}|${where.path}|${sha}`, 45_000, async () => {
     const via = await viaFor(where, repo)
     if (!via) return { state: null, reason: cliFor(where.kind) || 'git' }
@@ -5760,6 +6122,7 @@ async function ciStatus(repo, { ref = 'HEAD' } = {}) {
 }
 /** CI state of one review item (pull/merge request head), remembered for a minute. */
 function reviewCi(it, ttl = 60_000) {
+  if (it.provider === 'azure') return Promise.resolve(null)
   return slow('rci|' + it.url, async () => {
     const { w, via } = await itemTarget(it)
     if (w.kind === 'bitbucket') {
@@ -5780,6 +6143,7 @@ function reviewCi(it, ttl = 60_000) {
 
 // ---------- line comments on a pull/merge request ----------
 async function reviewLineComment(it, { path: file, line, side, body, headSha }) {
+  if (it.provider === 'azure') throw new GitError(AZURE_READ_ONLY)
   const text = String(body || '').trim()
   if (!text) throw new GitError('Write a comment first')
   if (!Number.isInteger(+line) || +line < 1) throw new GitError('bad line')
@@ -6944,7 +7308,7 @@ Click to open Git Control`
       // waiting for me: asked of me or assigned, not mine, not approved by me yet (as the panel counts it)
       const waiting = items.filter((i) => i.state === 'open' && (i.roles.includes('review') || i.roles.includes('assigned')) && !(i.me && i.author === i.me) && !i.roles.includes('mine') && !i.myApproved)
       const openNow = items.filter((i) => i.state === 'open') // everything the Open tab lists (Everyone)
-      const line = (i) => `${i.repo.split('/').pop()} ${i.provider === 'github' ? '#' : '!'}${i.number}: ${i.title}`
+      const line = (i) => `${i.repo.split('/').pop()} ${i.provider === 'gitlab' ? '!' : '#'}${i.number}: ${i.title}`
       await orca.host.call('statusBar.update', {
         id: 'reviews',
         // always there once signed in: how many are open (the Open tab's count), and how many of them
@@ -6963,7 +7327,7 @@ Click to open Git Control`
       // Notifications (desktop and Orca's phone app), all from this same list, no extra requests:
       // asked of me / assigned, a new MR in a repo open in Orca, a pipeline that just finished on one
       // that is mine or asked of me, and mine merged. The first poll only learns what is there.
-      const ref = (i) => `${i.repo.split('/').pop()} ${i.provider === 'github' ? '#' : '!'}${i.number}`
+      const ref = (i) => `${i.repo.split('/').pop()} ${i.provider === 'gitlab' ? '!' : '#'}${i.number}`
       const mineOrMe = (i) => i.roles.includes('mine') || (i.me && i.author === i.me) || i.roles.includes('review') || i.roles.includes('assigned')
       const t = Date.now()
       const now = new Map(items.map((i) => [i.url, { state: i.state, ci: i.ci || null, seen: t }]))

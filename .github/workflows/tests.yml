@@ -23,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: 'One suite (empty = all): quick, build, e2e, zoom, mobile, sidebar, detach, diff-tabs, bitbucket, compare, servers-ui, branch-start, screenshots'
+        description: 'One suite (empty = all): quick, build, e2e, zoom, mobile, sidebar, detach, diff-tabs, bitbucket, azure, compare, servers-ui, branch-start, screenshots'
         required: false
         default: ''
       repeat:
@@ -55,10 +55,10 @@ jobs:
           INPUT_SUITE: ${{ github.event.inputs.suite }}
           INPUT_REPEAT: ${{ github.event.inputs.repeat }}
           # suite:count pairs used when nothing was chosen by hand
-          DEFAULT_SPEC: 'quick:1 build:1 e2e:1 zoom:1 mobile:1 sidebar:1 detach:1 diff-tabs:1 bitbucket:1 compare:1 servers-ui:1 branch-start:1 screenshots:1'
+          DEFAULT_SPEC: 'quick:1 build:1 e2e:1 zoom:1 mobile:1 sidebar:1 detach:1 diff-tabs:1 bitbucket:1 azure:1 compare:1 servers-ui:1 branch-start:1 screenshots:1'
         run: |
           set -euo pipefail
-          KNOWN=" quick build e2e zoom mobile sidebar detach diff-tabs bitbucket compare servers-ui branch-start screenshots "
+          KNOWN=" quick build e2e zoom mobile sidebar detach diff-tabs bitbucket azure compare servers-ui branch-start screenshots "
           repeat="${INPUT_REPEAT:-1}"
           if ! [[ "$repeat" =~ ^([1-9]|10)$ ]]; then echo "::error::repeat must be a whole number from 1 to 10"; exit 1; fi
           if [ -n "${INPUT_SUITE:-}" ]; then
@@ -162,7 +162,7 @@ jobs:
               run build-unchanged git diff --exit-code --stat -- ../panel
               run i18n node ../tools/i18n.mjs --check
               ;;
-            e2e|zoom|mobile|sidebar|detach|diff-tabs|bitbucket|compare|branch-start)
+            e2e|zoom|mobile|sidebar|detach|diff-tabs|bitbucket|azure|compare|branch-start)
               run "$SUITE" node "$SUITE.mjs" .. "$shots/$SUITE" ;;
             servers-ui)
               run servers-ui node servers-ui.mjs .. "$shots/servers-ui" ;;
