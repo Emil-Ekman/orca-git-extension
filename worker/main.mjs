@@ -165,7 +165,7 @@ function editorEnv(args) {
 const GIT_STOP_TREE = new Set(['status', 'log', 'rev-parse', 'for-each-ref', 'show', 'diff-tree', 'cat-file', 'ls-files', 'ls-tree', 'name-rev', 'blame', 'check-ignore', 'check-attr', 'merge-base', 'rev-list', 'describe', 'shortlog', 'count-objects', 'grep', 'ls-remote', 'fetch', 'push'])
 /** The git command itself, past a leading `--literal-pathspecs` (a read stays a quiet read with it). */
 const gitSub = (args) => (args[0] === '--literal-pathspecs' ? args[1] : args[0])
-function gitOnce(cwd, args, { input, timeout = LOCAL_TIMEOUT, okCodes = [0], signal, env, raw } = {}) {
+function gitOnce(cwd, args, { input, timeout = LOCAL_TIMEOUT, okCodes = [0], signal, env, raw, upTo } = {}) {
   const t0 = Date.now()
   const sub = gitSub(args)
   const host = currentHost()
@@ -181,7 +181,7 @@ function gitOnce(cwd, args, { input, timeout = LOCAL_TIMEOUT, okCodes = [0], sig
     ...editorEnv(args),
     ...env
   }
-  const opts = { input, timeout, signal, maxBytes: 8 * 1024 * 1024, what: `git ${sub}`, tree: !!host || GIT_STOP_TREE.has(sub) } // keep answers well under the 1 MiB-ish budget after trimming
+  const opts = { input, timeout, signal, maxBytes: 8 * 1024 * 1024, what: `git ${sub}`, tree: !!host || upTo || GIT_STOP_TREE.has(sub), keepFirst: !!upTo } // keep answers well under the 1 MiB-ish budget after trimming
   // On an SSH host: the same git command line, run there in the repository's folder.
   // A bare repository is used only when named with --git-dir: tracked files can form one in a subfolder
   // of an ordinary clone, and git started there would read its config. Git Control does not open bare
@@ -200,6 +200,8 @@ function gitOnce(cwd, args, { input, timeout = LOCAL_TIMEOUT, okCodes = [0], sig
     if (!QUIET_GIT.has(sub)) logCmd(args, r.code, Date.now() - t0, host)
     if (r.spawnError) throw new GitError(r.spawnError.code === 'ENOENT' ? 'git was not found on PATH' : r.spawnError.message)
     if (r.killedFor) throw new GitError(r.killedFor)
+    // upTo (a diff only shown, never applied): what came before the limit, to its last whole line
+    if (r.capped) return trunc(r.out.toString('utf8'), Infinity, true)
     if (host && r.code === 127 && !r.out.length) throw new GitError(`git was not found on ${host} (${r.err || 'command not found'})`)
     if (okCodes.includes(r.code)) return raw ? r.out : r.out.toString('utf8')
     const stdout = r.out.toString('utf8')
@@ -227,8 +229,13 @@ const files = (list) => {
   if (!Array.isArray(list) || !list.length) throw new GitError('no files given')
   return list.map(String)
 }
-const trunc = (s, max = 400_000) =>
-  s.length > max ? s.slice(0, max) + '\n… (truncated)' : s
+/** At most `max` characters, cut after a whole line, ending in the mark the panel looks for; `cut` says the text was cut already. */
+const trunc = (s, max = 400_000, cut = s.length > max) => {
+  if (!cut && s.length <= max) return s
+  const head = s.slice(0, max)
+  const nl = head.lastIndexOf('\n')
+  return (nl > 0 ? head.slice(0, nl) : head) + '\n… (truncated)'
+}
 
 // ---------- repository ----------
 
@@ -916,14 +923,15 @@ async function diff(repo, { file, staged, untracked, context = 3 }) {
   const f = String(file)
   if (untracked) {
     const out = await git(repo, ['diff', '--no-color', '--no-index', '--', devNull(), f], {
-      okCodes: [0, 1]
+      okCodes: [0, 1],
+      upTo: true
     })
     return trunc(out)
   }
   const args = ['diff', '--no-color', `-U${+context || 3}`]
   if (staged) args.push('--cached')
   args.push('--', ...onePath(f))
-  return trunc(await git(repo, args))
+  return trunc(await git(repo, args, { upTo: true }))
 }
 /** One path's state, for a detached diff that stays current: asked of git for that path only (no 3,000-file cap). */
 async function fileStatus(repo, { file }) {
@@ -1151,7 +1159,8 @@ export async function commitGraphOnce(repo, common) {
 
 /** A commit's labels from a full %D, short as the panel shows them; `remotes` says which are remote branches (a local one can have the same name). */
 function labelsOf(raw) {
-  const full = raw ? raw.split(', ').filter((r) => !r.startsWith(CHECKPOINTS)) : []
+  // "grafted" (where a shallow history stops) and "replaced" are git's marks, not refs; a ref named so is refs/…/grafted here
+  const full = raw ? raw.split(', ').filter((r) => !r.startsWith(CHECKPOINTS) && r !== 'grafted' && r !== 'replaced') : []
   const remotes = full.filter((r) => r.startsWith('refs/remotes/')).map((r) => r.slice(13))
   return { refs: full.map((r) => r.replace(/^(HEAD -> |tag: )?refs\/(?:heads|tags|remotes)\//, '$1')), remotes: remotes.length ? remotes : undefined }
 }
@@ -1428,7 +1437,7 @@ async function commitFileDiff(repo, { hash, file }) {
     h,
     '--',
     ...onePath(String(file))
-  ])
+  ], { upTo: true })
   return trunc(out)
 }
 
@@ -6264,7 +6273,7 @@ const ops = {
   stashDrop: (r, a) => git(r, ['stash', 'drop', stashRef(a.ref)]),
   stashShow: async (r, a) => {
     const target = await stashTarget(r, a)
-    return trunc(await git(r, ['stash', 'show', '-p', '--include-untracked', '--no-color', target]).catch(() => git(r, ['stash', 'show', '-p', '--no-color', target])))
+    return trunc(await git(r, ['stash', 'show', '-p', '--include-untracked', '--no-color', target], { upTo: true }).catch(() => git(r, ['stash', 'show', '-p', '--no-color', target], { upTo: true })))
   },
 
   worktrees: async (r) => (await worktrees(r)).map((w) => ({ ...w, path: toLocator(w.path) })),
@@ -6510,7 +6519,7 @@ const ops = {
     return { files, behind: +counts[0] || 0, ahead: +counts[1] || 0, a: ha, b: hb }
   },
   compareFileDiff: async (r, a) =>
-    trunc(await git(r, ['diff', '--no-color', '-M', req(a.a, 'first revision'), req(a.b, 'second revision'), '--', ...onePath(String(a.file))])),
+    trunc(await git(r, ['diff', '--no-color', '-M', req(a.a, 'first revision'), req(a.b, 'second revision'), '--', ...onePath(String(a.file))], { upTo: true })),
 
   reflog: async (r) => {
     const raw = await git(r, ['reflog', '-n', '300', `--format=%H${SEP}%gd${SEP}%gs${SEP}%ct`], { okCodes: [0, 128] })

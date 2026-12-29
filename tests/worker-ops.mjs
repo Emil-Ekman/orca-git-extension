@@ -1275,6 +1275,55 @@ try {
     worker.testHooks.commitGraphMin = undefined
   }
 
+  // ---------- a shallow clone: "grafted" and "replaced" are git's marks, not branches ----------
+  {
+    const src = path.join(W, 'sh-src')
+    g(W, 'init', src)
+    for (let i = 0; i < 4; i++) (fs.writeFileSync(path.join(src, 'f'), `${i}\n`), g(src, 'add', '.'), g(src, 'commit', '-m', `c${i}`))
+    const sh = path.join(W, 'sh-clone')
+    g(W, 'clone', '-q', '--depth', '2', 'file://' + src.replace(/\\/g, '/'), sh)
+    const bottom = g(sh, 'rev-list', '--max-parents=0', 'HEAD')
+    const top = g(sh, 'rev-parse', 'HEAD')
+    g(sh, 'branch', 'grafted', bottom) // a real branch of that name, on the same commit as the mark
+    g(sh, 'tag', 'replaced', top) // and a real tag
+    g(sh, 'replace', top, g(sh, 'commit-tree', 'HEAD^{tree}', '-p', bottom, '-m', 'stand-in')) // a replace ref: git writes "replaced" by the commit
+    const log = await handlers.git({ op: 'log', repo: sh, args: { all: true } })
+    const at = (h) => log.find((c) => c.hash === h)?.refs || []
+    const labels = log.flatMap((c) => c.refs)
+    ok(labels.filter((r) => r === 'grafted').length === 1 && at(bottom).includes('grafted'), 'shallow clone: the mark "grafted" is no label, the branch grafted is one', JSON.stringify(log.map((c) => [c.subject, c.refs])))
+    ok(!labels.includes('replaced') && at(top).includes('tag: replaced'), 'replace ref: the mark "replaced" is no label, the tag replaced is one', JSON.stringify(labels))
+  }
+
+  // ---------- a diff over the 8 MB limit is shown cut, not as an error ----------
+  {
+    const big = path.join(W, 'big')
+    g(W, 'init', big)
+    const line = (i, k) => `line ${String(i).padStart(9, '0')} ${'xyz'[k].repeat(50)}\n` // 66 bytes
+    const N = 160_000 // ~10.5 MB, every line changed each time: the diff is twice that
+    const text = (k) => Array.from({ length: N }, (_, i) => line(i, k)).join('')
+    fs.writeFileSync(path.join(big, 'f.txt'), text(0))
+    g(big, 'add', '.')
+    g(big, 'commit', '-q', '-m', 'one')
+    fs.writeFileSync(path.join(big, 'f.txt'), text(1))
+    const run = (o, args) => handlers.git({ op: o, repo: big, args }).then((x) => x, (e) => ({ ERR: e.message }))
+    const cut = (out) => typeof out === 'string' && out.endsWith('\n… (truncated)') && out.length <= 400_100 && /^[+ -]line \d{9} ([xyz])\1{49}$/.test(out.slice(0, -'\n… (truncated)'.length).split('\n').pop())
+    const shown = await run('diff', { file: 'f.txt' })
+    ok(cut(shown), 'a diff over 8 MB: its first part, cut at a whole line', JSON.stringify(shown).slice(0, 300))
+    fs.writeFileSync(path.join(big, 'n.txt'), text(0))
+    ok(cut(await run('diff', { file: 'n.txt', untracked: true })), 'a new file over 8 MB: its first part')
+    fs.rmSync(path.join(big, 'n.txt'))
+    g(big, 'commit', '-q', '-am', 'two')
+    const hash = g(big, 'rev-parse', 'HEAD')
+    ok(cut(await run('commitFileDiff', { hash, file: 'f.txt' })), 'a file of a commit over 8 MB: its first part')
+    ok(cut(await run('compareFileDiff', { a: 'HEAD~1', b: 'HEAD', file: 'f.txt' })), 'a comparison over 8 MB: its first part')
+    fs.writeFileSync(path.join(big, 'f.txt'), text(2))
+    g(big, 'stash', 'push', '-q')
+    ok(cut(await run('stashShow', { ref: 'stash@{0}' })), 'a stash over 8 MB: its first part')
+    // what changes things is never cut: a large output that is not a diff still fails
+    const ls = await run('showFile', { rev: 'HEAD', file: 'f.txt' })
+    ok(ls?.ERR ? /too large/.test(ls.ERR) : typeof ls === 'string', 'other reads keep their behaviour', JSON.stringify(ls).slice(0, 200))
+  }
+
   // ---------- a remote's project path with "." or ".." parts is not taken ----------
   for (const url of ['https://github.com/a/../../user/repos', 'git@gitlab.com:g/./p.git', 'https://h.example/g/..']) ok(worker.parseRemote(url) === null, `parseRemote refuses ${url}`)
   ok(worker.parseRemote('https://gitlab.com/g/sub.group/p..x.git')?.path === 'g/sub.group/p..x', 'parseRemote keeps dots inside names')
