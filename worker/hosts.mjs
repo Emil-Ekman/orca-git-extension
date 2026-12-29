@@ -229,12 +229,46 @@ const systemExe = (exe) => path.join(process.env.SystemRoot || process.env.windi
  * Start a program by its full path (see findProgram); throws ENOENT when there is none. A .cmd or
  * .bat file runs through cmd.exe, from System32, with the path and each argument quoted.
  */
+// The groups of programs still running (Linux, macOS). A program that leads its own group no longer
+// gets a signal sent to the worker's group, so they are stopped when the worker ends: on its exit, on
+// SIGTERM, SIGINT or SIGHUP, and when its IPC channel closes. A SIGKILL to the worker cannot be caught.
+const groups = new Set()
+const stopGroups = () => {
+  for (const pid of groups)
+    try {
+      process.kill(-pid, 'SIGTERM')
+    } catch {}
+  groups.clear()
+}
+let watching = false
+function watchExit() {
+  if (watching) return
+  watching = true
+  process.on('exit', stopGroups)
+  process.on('disconnect', stopGroups)
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    const on = () => {
+      stopGroups()
+      process.removeListener(sig, on)
+      // nobody else listens: end as the signal would have ended the worker without us (same exit status)
+      if (!process.listenerCount(sig)) process.kill(process.pid, sig)
+    }
+    process.on(sig, on)
+  }
+}
 export function spawnProgram(bin, args, { group = false, ...opts } = {}) {
   // group (Linux, macOS): the program leads a process group of its own, so that stopProgram reaches
   // what it starts as well
   const own = group && process.platform !== 'win32'
   if (own) opts.detached = true
-  const mark = (c) => (own && (c.gcGroup = true), c)
+  const mark = (c) => {
+    if (!own || !c.pid) return c
+    c.gcGroup = true
+    watchExit()
+    groups.add(c.pid)
+    c.once('exit', () => groups.delete(c.pid))
+    return c
+  }
   // a stand-in written in Node (tests, on any OS) runs with Node
   if (/\.mjs$/.test(bin) && absoluteDir(bin)) return mark(spawn(process.execPath, [bin, ...args], { ...opts, shell: false }))
   const full = programPath(bin, opts.env || process.env)

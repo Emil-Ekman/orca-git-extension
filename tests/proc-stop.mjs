@@ -8,7 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import http from 'node:http'
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 const systemExe = (exe) => path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', exe)
 
@@ -207,6 +207,31 @@ const t = setInterval(() => {
     fs.rmSync(hook)
     g('commit', '-qm', 'one')
     ok(g('log', '--format=%s').trim() === 'one', 'the next commit works')
+
+    // the worker ends while a tool it started (in a group of its own) sleeps: the tool must go too.
+    // (a) SIGTERM to the worker, and it still ends by that signal; (c) its IPC channel and stdin closed
+    const sleeper = path.join(W, 'sleeper.mjs')
+    fs.writeFileSync(sleeper, `import fs from 'node:fs'\nfs.writeFileSync(process.argv[2], String(process.pid))\nsetTimeout(() => {}, 20000)\n`)
+    const host = path.join(W, 'worker-host.mjs')
+    fs.writeFileSync(host, `import { pathToFileURL } from 'node:url'
+const mod = await import(pathToFileURL(${JSON.stringify(path.resolve(ROOT, '../worker/main.mjs'))}).href)
+mod.default({ panels: { handle() {}, post() {} }, commands: { register() {} }, events: { on() {} }, log() {}, host: { has: () => false, async call() { return {} } } })
+mod.runProc(${JSON.stringify(sleeper)}, [process.argv[2]], { timeout: 30000 })
+`)
+    for (const how of ['SIGTERM', 'disconnect']) {
+      const pf = path.join(W, 'tool-' + how)
+      const w = spawn(process.execPath, [host, pf], { stdio: ['pipe', 'ignore', 'inherit', 'ipc'] })
+      const ended = new Promise((r) => w.on('exit', (code, sig) => r(sig || code)))
+      await until(() => fs.existsSync(pf) && fs.readFileSync(pf, 'utf8'), 10000)
+      const tool = +fs.readFileSync(pf, 'utf8')
+      pids.push(tool, w.pid)
+      if (how === 'SIGTERM') w.kill('SIGTERM')
+      else (w.stdin.end(), w.disconnect())
+      await new Promise((r) => setTimeout(r, 2000))
+      ok(!alive(tool), `worker ended by ${how}: the tool it was running (pid ${tool}) is gone`)
+      if (how === 'SIGTERM') ok((await ended) === 'SIGTERM', 'the worker still ends by SIGTERM itself', String(await ended))
+      else w.kill('SIGKILL')
+    }
   }
 
   // plain programs still work as before
