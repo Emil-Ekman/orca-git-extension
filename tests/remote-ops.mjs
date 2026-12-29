@@ -328,6 +328,50 @@ try {
       // the quick answer the panel draws the menu from knows it too, without waiting for names
       const quick = plainOf((await handlers['repo.resolve']({ focusOnly: true })).workspaces)
       ok(quick['bot-home'] === true && !quick.holder && !quick.wta && !quick.sub && !quick['bad-head'], 'the quick (focus-only) list carries the plain mark already known', JSON.stringify(quick))
+      // a folder that answers late (a drive that is away): the quick answer still comes in time, other calls meanwhile
+      {
+        let asked = 0
+        const late = path.resolve(at('bot-home')).toLowerCase()
+        worker.testHooks.plainStat = (p) => {
+          asked++
+          return path.resolve(p).toLowerCase() === late ? new Promise((r) => setTimeout(() => r(fs.promises.stat(p)), 1500)) : fs.promises.stat(p)
+        }
+        try {
+          const t0 = Date.now()
+          const other = handlers['repo.inside']({ path: at('holder') }).then(() => Date.now() - t0)
+          const slow = await handlers['repo.resolve']({ focusOnly: true })
+          const took = Date.now() - t0
+          ok(asked > 0, 'the quick answer asks the folders without blocking the worker (an asynchronous stat)', String(asked))
+          ok(took < 1000 && !slow.workspaces.find((w) => w.id === 'ws-bot-home')?.plain, 'a folder that answers late does not hold the quick answer: its row simply stays', String(took))
+          ok((await other) < 1000, 'other calls are answered while a folder is late', String(await other))
+          await new Promise((r) => setTimeout(r, 1700))
+        } finally {
+          worker.testHooks.plainStat = null
+        }
+      }
+      // the background pass leaves alone folders already judged and unchanged, even after the minute
+      {
+        const realNow = Date.now
+        let shift = 0
+        let looks = 0
+        Date.now = () => realNow() + shift
+        worker.testHooks.insideBetween = () => { looks++ }
+        try {
+          await handlers['repo.resolve']({ focusOnly: true })
+          await new Promise((r) => setTimeout(r, 500))
+          looks = 0
+          for (let i = 0; i < 3; i++) {
+            shift += 61_000
+            await events['workspace.changed']({ context: null })
+            await handlers['repo.resolve']({ focusOnly: true })
+            await new Promise((r) => setTimeout(r, 300))
+          }
+          ok(looks === 0, 'focus changes do not look through unchanged plain folders again each minute', String(looks))
+        } finally {
+          Date.now = realNow
+          worker.testHooks.insideBetween = null
+        }
+      }
       // the focused plain folder: still followed, and still offered git init
       focusedId = 'ws-bot-home'
       await events['workspace.changed']({ context: { workspaceId: focusedId } })

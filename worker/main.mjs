@@ -1,6 +1,7 @@
 // Git Control worker: runs git for the panel. No dependencies, plain Node.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { baseEnv, collect as collectProc, findProgram, forgetPrograms, pathDirs, pathOf, programPath, spawnProgram, terminalCommand, commandLine, currentHost, fsx, hostKey, hpath, inRepo, isLocator, locator, onHost, parseLocator, remote, findRepos, branchesOf, HostError, setDestinationResolver, sshDestination, sshConfigAlias, sshConfigAliases, sshResolve, toLocator } from './hosts.mjs'
@@ -369,36 +370,49 @@ async function namedWorkspaces(orca, rows) {
 const isPlainFolder = (w, inside) => w.kind === 'folder' && !!inside?.plain && !inside.children.length
 // this computer's folder workspaces → { m: the folder's mtime when looked at, plain }
 const plainFolders = new Map()
+/** The folder's mtime, never blocking the worker: a drive that is away answers late or not at all. */
+const folderMtime = (p) => (testHooks.plainStat ? testHooks.plainStat(p) : fsp.stat(p)).then((st) => st.mtimeMs)
+const localFolder = (w) => w.kind === 'folder' && !!w.path && !isLocator(w.path)
+/** A network path (\\server\share, WSL's \\wsl$ too): looked at only when names are asked for, never in passing. */
+const networkPath = (p) => /^[\\/]{2}/.test(String(p))
 /**
  * isPlainFolder for a workspace on this computer (a server's folders keep their rows: no new wait there).
  * A folder that changed since (git init, a clone into it) is looked at again at once, not a minute later.
+ * `onlyNew`: the background pass, which leaves alone a folder already judged and unchanged.
  */
-async function plainFolder(w) {
-  if (w.kind !== 'folder' || !w.path || isLocator(w.path)) return false
+async function plainFolder(w, { onlyNew = false } = {}) {
+  if (!localFolder(w)) return false
   const p = path.resolve(w.path)
-  let m
-  try {
-    m = statSync(p).mtimeMs
-  } catch {
-    return false // gone: the row stays with its error
-  }
-  const changed = plainFolders.get(p)?.m !== m
+  if (onlyNew && networkPath(p)) return false
+  const m = await folderMtime(p).catch(() => null)
+  if (m === null) return false // gone or unreadable: the row stays with its error
+  const seen = plainFolders.get(p)
+  const changed = seen?.m !== m
+  if (onlyNew && !changed) return seen.plain
   if (changed) workspaceNames.delete(hostKey(p)) // named again too, now that it may be a repository
+  testHooks.plainLook?.(p)
   const plain = isPlainFolder(w, await reposInside(p, { fresh: changed }).catch(() => null))
   remember(plainFolders, p, { m, plain }, 200)
   return plain
 }
-/** The last verdict of plainFolder, without waiting: only while the folder has not changed since. */
-function knownPlain(w) {
-  if (w.kind !== 'folder' || !w.path || isLocator(w.path)) return false
+/** The last verdict of plainFolder, while the folder has not changed since; false when unsure. */
+async function knownPlain(w) {
+  if (!localFolder(w)) return false
   const p = path.resolve(w.path)
   const seen = plainFolders.get(p)
   if (!seen?.plain) return false
-  try {
-    return statSync(p).mtimeMs === seen.m
-  } catch {
-    return false
-  }
+  return (await folderMtime(p).catch(() => null)) === seen.m
+}
+/** The plain marks known for these rows, answered within `ms` in all: a row with no answer in time stays. */
+async function quickPlain(rows, ms = 200) {
+  const marks = rows.map(() => false)
+  let timer
+  await Promise.race([
+    Promise.all(rows.map((w, i) => knownPlain(w).then((v) => (marks[i] = v), () => {}))),
+    new Promise((r) => (timer = setTimeout(r, ms)))
+  ])
+  clearTimeout(timer)
+  return rows.map((w, i) => (marks[i] ? { ...w, plain: true } : w))
 }
 
 // ---------- SSH hosts ----------
@@ -6635,8 +6649,9 @@ export default function activate(orca) {
     else {
       // what is known of plain folders already, without waiting; the rest is looked at in the background,
       // so the picker can leave them out when it opens (asking for names there would only come after)
-      workspaces = rows.map((w) => (knownPlain(w) ? { ...w, plain: true } : w))
-      pool(rows.filter((w) => !w.repoName), 4, (w) => plainFolder(w).catch(() => {})).catch(() => {}) // this computer's folders only; kept a minute
+      workspaces = await quickPlain(rows)
+      // only folders not judged yet or changed since; the named read (the menu) refreshes the rest
+      pool(rows.filter((w) => !w.repoName && localFolder(w)), 4, (w) => plainFolder(w, { onlyNew: true }).catch(() => {})).catch(() => {})
     }
     let focused = null
     let unknown = false // Orca names a workspace, and it is none of these
