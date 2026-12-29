@@ -61,6 +61,7 @@ let updatedAt = at(1) // the request's updated_at
 let busy = 0 // pages of lists being answered now, and the most at once
 let busyMax = 0
 const log = []
+const smallLog = [] // pull request 2 / merge request 5: what was asked and answered, in order
 const server = http.createServer((rq, rs) => {
   const u = new URL(rq.url, 'http://x')
   log.push(rq.url)
@@ -79,6 +80,9 @@ const server = http.createServer((rq, rs) => {
   if (KIND === 'github') {
     if (rq.headers.authorization !== 'Bearer TESTTOKEN') return send(401, { message: 'Bad credentials' })
     if (p === '/user') return send(200, { login: 'me', id: 1 })
+    // pull request 2: small lists, and the request itself answers late (does the detail wait for it?)
+    if (p === '/repos/o/r/pulls/2') return (smallLog.push('request asked'), setTimeout(() => (smallLog.push('request answered'), send(200, { number: 2, title: 'Small', body: '', state: 'open', user: { login: 'dev' }, head: { ref: 'f', sha: 'abc1234567' }, base: { ref: 'main' }, requested_reviewers: [], updated_at: at(1) })), 300))
+    if (/^\/repos\/o\/r\/(pulls|issues)\/2\/(reviews|comments|commits)$/.test(p)) return smallLog.push('list asked'), setTimeout(() => send(200, []), 100)
     if (p === '/repos/o/r/pulls/1') {
       if (rq.headers.accept === 'application/vnd.github.diff')
         return ghDiffRefused ? send(406, { message: 'Sorry, the diff exceeded the maximum number of files (300). Consider using \'List pull requests files\' API or locally cloning the repository instead.', errors: [{ resource: 'PullRequest', field: 'diff', code: 'too_large' }] }) : send(200, 'diff --git a/x b/x\n', { 'Content-Type': 'text/plain' })
@@ -97,6 +101,8 @@ const server = http.createServer((rq, rs) => {
     const mr = (n, project) => ({ iid: n, project_id: project, title: 'Big', description: 'D', state: 'opened', author: { username: 'dev' }, source_branch: 'feature', target_branch: 'main', sha: 'abc1234567', source_project_id: project, diff_refs: { base_sha: 'b1000000', start_sha: 'a1000000', head_sha: 'abc1234567' }, reviewers: [], updated_at: updatedAt })
     if (p === '/api/v4/user') return send(200, { username: 'me' })
     if (p === '/api/v4/projects/42/merge_requests/3') return send(200, mr(3, 42))
+    if (p === '/api/v4/projects/42/merge_requests/5') return (smallLog.push('request asked'), setTimeout(() => (smallLog.push('request answered'), send(200, mr(5, 42))), 300))
+    if (/^\/api\/v4\/projects\/42\/merge_requests\/5\/(notes|commits)$/.test(p)) return smallLog.push('list asked'), setTimeout(() => send(200, []), 100)
     if (p === '/api/v4/projects/42/merge_requests/3/diffs') return page(GL.diffs)
     // the deprecated one gives up on this large one: its first 100 files, overflow
     if (p === '/api/v4/projects/42/merge_requests/3/changes') return send(200, { ...mr(3, 42), changes: GL.diffs.slice(0, 100), overflow: true })
@@ -140,6 +146,14 @@ const asked = (re) => log.filter((x) => re.test(x.split('?')[0]))
 try {
   if (KIND === 'github') {
     const it = { provider: 'github', host, protocol: 'http', url: `http://${host}/o/r/pull/1` }
+    // a small request: everything asked together, the lists before the request itself has answered
+    {
+      const t0 = Date.now()
+      await call('reviews.detail', { ...it, url: `http://${host}/o/r/pull/2` })
+      const ms = Date.now() - t0
+      console.log('a small request opens in', ms, 'ms (the request itself answers after 300 ms, each list after 100 ms)')
+      ok(smallLog.indexOf('list asked') >= 0 && smallLog.indexOf('list asked') < smallLog.indexOf('request answered'), 'a small request: the lists are asked before the request itself has answered', smallLog.join(', '))
+    }
     log.length = 0
     const d = await call('reviews.detail', it)
     const bodies = d.comments.map((c) => c.body)
@@ -162,6 +176,23 @@ try {
     log.length = 0
     await call('reviews.detail', it)
     ok(asked(/\/pulls\/1\/commits$/).length === 11, 'changed (updated_at): read again in full', asked(/\/pulls\/1\/commits$/).length)
+    // a comment on page 2 edited, updated_at the same: shown after a Refresh, and after 5 minutes
+    const newest = (x) => x.comments.find((c) => /^comment 150/.test(c.body) || /^edited/.test(c.body))?.body
+    GH.issueComments[149] = { ...GH.issueComments[149], body: 'edited once' }
+    const kept = newest(await call('reviews.detail', it))
+    const refreshed = newest(await call('reviews.detail', { ...it, fresh: true }))
+    ok(kept === 'comment 150' && refreshed === 'edited once', 'an edited comment on page 2 shows after a Refresh', JSON.stringify([kept, refreshed]))
+    GH.issueComments[149] = { ...GH.issueComments[149], body: 'edited twice' }
+    await call('git', { op: 'status', repo, args: { fresh: true } }) // the Refresh of the other tabs
+    const afterGit = newest(await call('reviews.detail', it))
+    GH.issueComments[149] = { ...GH.issueComments[149], body: 'edited thrice' }
+    const soon = newest(await call('reviews.detail', it))
+    mod.testHooks.now = () => Date.now() + 5 * 60_000 + 1000
+    const later = newest(await call('reviews.detail', it))
+    delete mod.testHooks.now
+    GH.issueComments[149] = { ...GH.issueComments[149], body: 'comment 150' }
+    ok(afterGit === 'edited twice', 'a Refresh elsewhere (fresh) drops them too', afterGit)
+    ok(soon === 'edited twice' && later === 'edited thrice', 'kept 5 minutes at most', JSON.stringify([soon, later]))
     // no rel="last", only rel="next" with a cursor: followed page by page
     noLast = true
     updatedAt = at(6000)
@@ -201,6 +232,14 @@ try {
     }
   } else {
     const it = { provider: 'gitlab', host, protocol: 'http', projectId: 42, number: 3, url: `http://${host}/group/proj/-/merge_requests/3` }
+    // a small request: everything asked together, the lists before the request itself has answered
+    {
+      const t0 = Date.now()
+      await call('reviews.detail', { ...it, number: 5, url: `http://${host}/group/proj/-/merge_requests/5` })
+      const ms = Date.now() - t0
+      console.log('a small request opens in', ms, 'ms (the request itself answers after 300 ms, each list after 100 ms)')
+      ok(smallLog.indexOf('list asked') >= 0 && smallLog.indexOf('list asked') < smallLog.indexOf('request answered'), 'a small request: the lists are asked before the request itself has answered', smallLog.join(', '))
+    }
     const d = await call('reviews.detail', it)
     const notes = d.comments.map((c) => c.body)
     ok(notes.length === 130 && notes.includes('note 130') && notes.includes('note 1'), 'two pages of notes: all 130, newest and oldest', notes.length)

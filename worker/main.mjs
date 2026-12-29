@@ -3099,8 +3099,11 @@ async function onePageAtATime(f) {
     else pagesBusy--
   }
 }
-// a list's pages after the first, kept with the stamp (updated_at) of the request they were read at
+// a list's pages after the first, kept with the stamp (updated_at) of the request they were read at:
+// 5 minutes at most (an edited comment need not change updated_at), 30 lists, dropped on a Refresh
 const laterPages = new Map()
+const LATER_PAGES_MS = 5 * 60_000
+const pagesNow = () => testHooks.now?.() ?? Date.now()
 const linkRel = (link, rel) => (String(link).split(',').find((p) => new RegExp(`rel="?${rel}"?`).test(p)) || '').match(/<([^>]+)>/)?.[1] || ''
 
 /**
@@ -3109,8 +3112,9 @@ const linkRel = (link, rel) => (String(link).split(',').find((p) => new RegExp(`
  * over the worker. With rel="last" the newest are kept past the cap: the last pages (lists that start
  * with the oldest), or the first ones with `newestFirst`. Without it (GitLab leaves it out of large
  * lists, cursor lists give only rel="next"), rel="next" is followed page by page up to the cap. `more`:
- * pages were left. With `stamp` (the request's updated_at) the first page is read again each time and
- * the others only when the stamp or the number of pages changed. `key` names the array of an answer
+ * pages were left. With `stamp` (the request's updated_at, or a promise of it, waited for only when
+ * there are more pages, so they are never older than it) the first page is read again each time and
+ * the others only when the stamp or the number of pages changed, or after 5 minutes. `key` names the array of an answer
  * that is an object ({ jobs: [...] }).
  */
 async function forgePages(w, via, apiPath, { cap = 10, cwd, key, newestFirst = false, stamp } = {}) {
@@ -3122,26 +3126,32 @@ async function forgePages(w, via, apiPath, { cap = 10, cwd, key, newestFirst = f
   }
   const first = await at(1)
   const lastUrl = linkRel(first.link, 'last')
+  if (!lastUrl && !linkRel(first.link, 'next')) return items(first)
+  if (lastUrl && +(lastUrl.match(/[?&]page=(\d+)/)?.[1] || 1) < 2) return items(first)
+  // more pages: now the stamp
+  stamp = stamp ? await Promise.resolve(stamp).catch(() => undefined) : undefined
   const memo = `${w.protocol}|${w.host}|${via}|${apiPath}`
-  const kept = stamp && laterPages.get(memo)
+  const old = laterPages.get(memo)
+  const kept = stamp && old && pagesNow() - old.at < LATER_PAGES_MS ? old : null
   const done = (pages, more, last) => {
     if (stamp) {
       laterPages.delete(memo)
-      laterPages.set(memo, { stamp, last, pages: pages.slice(1) })
-      if (laterPages.size > 100) laterPages.delete(laterPages.keys().next().value)
+      laterPages.set(memo, { stamp, last, pages: pages.slice(1), at: pagesNow() })
+      if (laterPages.size > 30) laterPages.delete(laterPages.keys().next().value)
     }
     const list = (!newestFirst && more && lastUrl ? pages.slice(1) : pages).flatMap(items)
     return Object.assign(list, { more })
   }
   if (!lastUrl) {
     let next = linkRel(first.link, 'next')
-    if (!next) return items(first)
     if (kept && kept.stamp === stamp && kept.last === 'next') return Object.assign([first, ...kept.pages].flatMap(items), { more: kept.more })
     // only rel="next": followed one by one (its URL, which a cursor list needs), up to the cap
     const pages = [first]
     while (next && pages.length < cap) {
       const u = new URL(next)
-      const r = await get(u.pathname.replace(/^\/api\/v[34](?=\/)/, '') + u.search)
+      // the path under the API's own (apiBase: /api/v4, /api/v3 or none), as the other requests give it
+      const root = new URL(apiBase(w)).pathname.replace(/\/+$/, '')
+      const r = await get((root && u.pathname.startsWith(root + '/') ? u.pathname.slice(root.length) : u.pathname) + u.search)
       pages.push(r)
       next = linkRel(r.link, 'next')
     }
@@ -3150,7 +3160,6 @@ async function forgePages(w, via, apiPath, { cap = 10, cwd, key, newestFirst = f
     return out
   }
   const last = +(lastUrl.match(/[?&]page=(\d+)/)?.[1] || 1)
-  if (last < 2) return items(first)
   if (kept && kept.stamp === stamp && kept.last === last) return done([first, ...kept.pages], last > cap, last)
   const wanted = newestFirst ? [2, Math.min(cap, last)] : [Math.max(2, last - cap + 1), last]
   const rest = await Promise.all(Array.from({ length: Math.max(0, wanted[1] - wanted[0] + 1) }, (_, i) => at(wanted[0] + i)))
@@ -5418,9 +5427,9 @@ async function reviewDetail(it) {
   if (w.kind === 'github') {
     const get = (p) => forgeCall(w, via, 'GET', p)
     const base = `/repos/${w.path}`
-    // the request first: the lists' later pages are read again only when it changed (its updated_at)
-    const pr0 = await get(`${base}/pulls/${w.number}`)
-    const all = (p) => forgePages(w, via, p, { stamp: pr0?.updated_at || undefined })
+    // all together; a list's later pages wait for the request (its updated_at: read again only when it changed)
+    const pr0 = get(`${base}/pulls/${w.number}`)
+    const all = (p) => forgePages(w, via, p, { stamp: pr0.then((x) => x?.updated_at || undefined) })
     const [pr, reviews, issueComments, lineComments, commits, meU] = await Promise.all([
       pr0,
       soft(all(`${base}/pulls/${w.number}/reviews`)),
@@ -5474,8 +5483,8 @@ async function reviewDetail(it) {
       commits: (Array.isArray(commits) ? commits : []).map((c) => ({ sha: c.sha, subject: String(c.commit?.message || '').split('\n')[0], author: c.commit?.author?.name || c.author?.login || '', at: t(c.commit?.author?.date) }))
     }
   }
-  const mr0 = await gitlabGet(w, via, w.mr)
-  const stamp = mr0?.updated_at || undefined
+  const mr0 = gitlabGet(w, via, w.mr)
+  const stamp = mr0.then((x) => x?.updated_at || undefined)
   const [mr, approvals, notes, commits, meU] = await Promise.all([
     mr0,
     soft(gitlabGet(w, via, `${w.mr}/approvals`)),
@@ -6905,7 +6914,7 @@ export default function activate(orca) {
     const scopeGlobal = args.scope === 'global'
     if (!repo && !(NO_REPO_OK.has(op) && (scopeGlobal || op === 'init' || op === 'clone')))
       throw new GitError('no repository selected')
-    if (args.fresh) shortMemo.clear() // an explicit Refresh: nothing from the short cache
+    if (args.fresh) shortMemo.clear(), laterPages.clear() // an explicit Refresh: nothing from the short cache
     if (READ_ONLY_OPS.has(op)) return fn(repo, args)
     // Anything that may change the repository: drop the shared short-lived answers before and after.
     shortMemo.clear()
@@ -7210,7 +7219,10 @@ Click to open Git Control`
   })
   orca.panels.handle('mr.people', async ({ repo, query } = {}) => mrPeople(reqPath(repo, 'repo'), { query }))
   orca.panels.handle('mr.setup', async ({ repo, step } = {}) => mrSetup(orca, reqPath(repo, 'repo'), { step }))
-  orca.panels.handle('reviews.list', ({ repo, fresh, quick } = {}) => reviewsList(orca, repo, { fresh, quick: !!quick }))
+  orca.panels.handle('reviews.list', ({ repo, fresh, quick } = {}) => {
+    if (fresh) laterPages.clear() // the Refresh button: the approvals' later pages too
+    return reviewsList(orca, repo, { fresh, quick: !!quick })
+  })
   // Show more under All: the next page of merged ones only
   orca.panels.handle('reviews.moreMerged', ({ repo, page } = {}) => reviewsList(orca, repo, { page, mergedOnly: true }))
   orca.panels.handle('ai.review', async (input = {}) => aiReview(input, await pickAgent(input, 'review')))
@@ -7226,7 +7238,8 @@ Click to open Git Control`
     return { people, singleReviewer }
   })
   orca.panels.handle('reviews.setReviewers', (input = {}) => setReviewers(input))
-  orca.panels.handle('reviews.detail', (input = {}) => reviewDetail(input))
+  // fresh: a Refresh that says so (the request tab's own Refresh sends what its poll sends: the 5 minutes hold there)
+  orca.panels.handle('reviews.detail', (input = {}) => (input.fresh && laterPages.clear(), reviewDetail(input)))
   orca.panels.handle('reviews.checkout', (input = {}) => reviewCheckout(orca, input))
   orca.panels.handle('reviews.queue', ({ items = [], approve = true } = {}) => queueMerges(items, { approve }))
   orca.panels.handle('reviews.queueState', () => mergeQueueState())
