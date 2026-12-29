@@ -197,6 +197,24 @@ try {
     GH.issueComments[149] = { ...GH.issueComments[149], body: 'comment 150' }
     ok(afterGit === 'edited twice', 'a Refresh elsewhere (fresh) drops them too', afterGit)
     ok(soon === 'edited twice' && later === 'edited thrice', 'kept 5 minutes at most', JSON.stringify([soon, later]))
+    // as the tab does: a read every 2 minutes, updated_at the same; the edit shows by the read after 5 minutes
+    for (const next of [false, true]) {
+      noLast = next
+      let clock = Date.now()
+      mod.testHooks.now = () => clock
+      GH.issueComments[149] = { ...GH.issueComments[149], body: 'edited before' }
+      await call('reviews.detail', { ...it, fresh: true })
+      GH.issueComments[149] = { ...GH.issueComments[149], body: 'edited after' }
+      const seen = []
+      for (let m = 2; m <= 8; m += 2) {
+        clock += 2 * 60_000
+        seen.push(newest(await call('reviews.detail', it)))
+      }
+      delete mod.testHooks.now
+      ok(seen[2] === 'edited after', `a read every 2 minutes (${next ? 'rel="next"' : 'rel="last"'}): the edit shows by the read at 6 minutes`, JSON.stringify(seen))
+    }
+    noLast = false
+    GH.issueComments[149] = { ...GH.issueComments[149], body: 'comment 150' }
     // no rel="last", only rel="next" with a cursor: followed page by page
     noLast = true
     updatedAt = at(6000)
@@ -205,6 +223,7 @@ try {
     ok(nx.comments.filter((c) => /^comment /.test(c.body)).length === 150 && asked(/\/issues\/1\/comments$/).length === 2 && log.some((x) => x.includes('cursor=c2')), 'only rel="next": both pages, by its cursor', asked(/\/issues\/1\/comments$/).join(' '))
     ok(nx.commits.length === 1000 && asked(/\/pulls\/1\/commits$/).length === 10, 'only rel="next": up to the cap (10 pages)', `${nx.commits.length} ${asked(/\/pulls\/1\/commits$/).length}`)
     noLast = false
+    GH.issueComments[149] = { ...GH.issueComments[149], body: 'comment 150' }
 
     // the diff: refused as too large (406), then read from the files
     log.length = 0
@@ -257,6 +276,7 @@ try {
     const nx = await call('reviews.detail', it)
     ok(nx.comments.length === 130 && asked(/\/notes$/).length === 2 && log.some((x) => x.includes('cursor=c2')), 'only rel="next": both pages of notes, by its cursor', JSON.stringify([nx.comments.length, asked(/\/notes$/)]))
     noLast = false
+    GH.issueComments[149] = { ...GH.issueComments[149], body: 'comment 150' }
     busyMax = 0
     log.length = 0
     const diff = await call('reviews.diff', it).catch((e) => ({ diff: '', cutFiles: [], failed: e.message }))

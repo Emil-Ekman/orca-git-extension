@@ -3133,10 +3133,11 @@ async function forgePages(w, via, apiPath, { cap = 10, cwd, key, newestFirst = f
   const memo = `${w.protocol}|${w.host}|${via}|${apiPath}`
   const old = laterPages.get(memo)
   const kept = stamp && old && pagesNow() - old.at < LATER_PAGES_MS ? old : null
-  const done = (pages, more, last) => {
+  // at: when the later pages were read (kept pages keep theirs: using them does not make them newer)
+  const done = (pages, more, last, at = pagesNow()) => {
     if (stamp) {
       laterPages.delete(memo)
-      laterPages.set(memo, { stamp, last, pages: pages.slice(1), at: pagesNow() })
+      laterPages.set(memo, { stamp, last, pages: pages.slice(1), at })
       if (laterPages.size > 30) laterPages.delete(laterPages.keys().next().value)
     }
     const list = (!newestFirst && more && lastUrl ? pages.slice(1) : pages).flatMap(items)
@@ -3160,7 +3161,7 @@ async function forgePages(w, via, apiPath, { cap = 10, cwd, key, newestFirst = f
     return out
   }
   const last = +(lastUrl.match(/[?&]page=(\d+)/)?.[1] || 1)
-  if (kept && kept.stamp === stamp && kept.last === last) return done([first, ...kept.pages], last > cap, last)
+  if (kept && kept.stamp === stamp && kept.last === last) return done([first, ...kept.pages], last > cap, last, kept.at)
   const wanted = newestFirst ? [2, Math.min(cap, last)] : [Math.max(2, last - cap + 1), last]
   const rest = await Promise.all(Array.from({ length: Math.max(0, wanted[1] - wanted[0] + 1) }, (_, i) => at(wanted[0] + i)))
   return done([first, ...rest], last > cap, last)
