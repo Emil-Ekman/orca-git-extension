@@ -135,11 +135,18 @@ async function until(fn, label, ms = 8000) {
 const exists = (sel) => page.$(sel).then(Boolean)
 const zoomOf = () => page.evaluate(() => document.documentElement.style.zoom || '1')
 // The page steps its zoom 200 ms after the key (it first sees whether Orca zoomed the window), so a
-// busy machine can take longer: read the zoom until it is what the check wants, or the deadline passes.
+// busy machine can take longer: read the zoom until it is what the check wants and has then not changed
+// for 400 ms (a second step would come 200 ms after the first), and return the value it settled on.
+// At the deadline, the last value read.
 const zoomAfter = async (ok, ms = 5000) => {
   const end = Date.now() + ms
   let z = await zoomOf()
-  while (!ok(z) && Date.now() < end) { await sleep(50); z = await zoomOf() }
+  let since = Date.now()
+  while (Date.now() < end && !(ok(z) && Date.now() - since >= 400)) {
+    await sleep(50)
+    const n = await zoomOf()
+    if (n !== z) (z = n), (since = Date.now())
+  }
   return z
 }
 const check = (ok, label, extra = '') => (results.push([ok, label]), console.log(ok ? 'PASS' : 'FAIL', label, extra))
