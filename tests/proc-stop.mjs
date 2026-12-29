@@ -164,6 +164,51 @@ const t = setInterval(() => {
     ok(await until(() => below.every((p) => !alive(p)), 2000), `what git started is gone (${below.join(', ')})`, below.filter(alive).join())
   }
 
+  if (!win) {
+    // Linux and macOS: stopProgram sends SIGTERM to git alone. git must take its helper (git-remote-http)
+    // down with it, and a git stopped while it writes must not leave its .lock behind.
+    const srv = http.createServer(() => {}).listen(0, '127.0.0.1')
+    await new Promise((r) => srv.on('listening', r))
+    const url = `http://127.0.0.1:${srv.address().port}/x`
+    const ours = async () => (await promisify(execFile)('ps', ['-A', '-o', 'pid=,command='], { encoding: 'utf8' })).stdout.split('\n').filter((l) => l.includes(url)).map((l) => +l.trim().split(/\s+/)[0]).filter((p) => p && p !== process.pid)
+    let t0 = Date.now()
+    const gitRun = hosts.collect('git', ['ls-remote', url], { timeout: 4000, what: 'git ls-remote', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })
+    await new Promise((r) => setTimeout(r, 1200))
+    const below = await ours()
+    const r9 = await gitRun
+    const ms9 = Date.now() - t0
+    srv.close()
+    pids.push(...below)
+    console.log(`  git ls-remote: answered in ${ms9} ms; started ${below.length} processes below it`)
+    ok(ms9 < 6000 && r9.killedFor === 'git ls-remote timed out after 4 s', `git waiting on the network answers soon after its limit (${ms9} ms)`, JSON.stringify(r9.killedFor))
+    ok(below.length >= 2, 'git had started its helper (seen in the process list)', below.join())
+    ok(await until(() => below.every((p) => !alive(p)), 2000), `what git started is gone (${below.join(', ')})`, below.filter(alive).join())
+
+    // a commit stopped while its hook runs: no index.lock is left, so the next commit works
+    const repo = path.join(W, 'repo')
+    fs.mkdirSync(repo)
+    const g = (...a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8' })
+    g('init', '-q')
+    g('config', 'user.name', 'T')
+    g('config', 'user.email', 't@e')
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'a\n')
+    g('add', 'a.txt')
+    const hook = path.join(repo, '.git', 'hooks', 'pre-commit')
+    fs.writeFileSync(hook, `#!/bin/sh\necho $$ > '${path.join(W, 'hook-pid')}'\nsleep 10\n`, { mode: 0o755 })
+    t0 = Date.now()
+    const rc = await hosts.collect('git', ['commit', '-qm', 'one'], { cwd: repo, timeout: 1500, what: 'git commit', tree: false })
+    const msc = Date.now() - t0
+    const hookPid = +fs.readFileSync(path.join(W, 'hook-pid'), 'utf8')
+    pids.push(hookPid)
+    ok(/^git commit timed out/.test(rc.killedFor || ''), `a commit past its limit answers (${msc} ms)`, JSON.stringify(rc.killedFor))
+    ok(await until(() => !fs.existsSync(path.join(repo, '.git', 'index.lock')), 2000), 'git took its index.lock away when stopped')
+    // the hook git started is not ours to wait for, but note whether it outlives git
+    console.log(`  the pre-commit hook (pid ${hookPid}) ${alive(hookPid) ? 'was still running after git stopped (it ends on its own)' : 'stopped with git'}`)
+    fs.rmSync(hook)
+    g('commit', '-qm', 'one')
+    ok(g('log', '--format=%s').trim() === 'one', 'the next commit works')
+  }
+
   // plain programs still work as before
   const hi = path.join(W, 'hi.mjs')
   fs.writeFileSync(hi, `process.stdin.pipe(process.stdout)`)
