@@ -3632,14 +3632,19 @@ function bitbucketLoginCommand(host, { replace = false } = {}) {
   }
   const file = path.join(dir, `${name}.sh`)
   const input = `printf 'protocol=https\\nhost=%s\\n\\n' '${host}'`
-  const lines = []
+  const rmDir = `rm -rf '${dir.replace(/'/g, `'\\''`)}'`
+  // Git on Linux comes with no credential helper: `git credential approve` then keeps nothing and still
+  // succeeds, and the script said "Saved." for a token that was gone at once
+  const lines = [
+    `if [ -z "$(git config --get-urlmatch credential.helper 'https://${host}')" ]; then echo 'Git has no credential helper here, so it cannot keep the token. Set one up first (git-scm.com/doc/credential-helpers), then press Check again in Git Control.'; ${rmDir}; exit 1; fi`
+  ]
   if (replace)
     lines.push(
       `if git config --get-all credential.helper | grep -q manager; then git config --global 'credential.https://${host}.provider' generic; fi`,
       `${input} | git credential reject`,
       `echo 'The old saved login for ${host} was removed.'`
     )
-  lines.push(`echo '${say}'`, `${input} | git credential fill | git credential approve && echo 'Saved.'`, `rm -rf '${dir.replace(/'/g, `'\\''`)}'`, '')
+  lines.push(`echo '${say}'`, `${input} | git credential fill | git credential approve && echo 'Saved.'`, rmDir, '')
   writeFileSync(file, lines.join('\n'))
   return `sh '${file.replace(/'/g, `'\\''`)}'`
 }
