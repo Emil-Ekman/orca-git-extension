@@ -1668,8 +1668,14 @@ function glabHostArgs(name, args, env) {
 // `tree`: stop what it started too (see stopProgram). Never for Orca's own CLI: it may have started the
 // Orca service that other windows and terminals live in, so only the CLI itself is stopped.
 export function runProc(name, args, { cwd, input, timeout = 60_000, env, raw = false, maxBytes = 0, localCwd = false, tree = name !== ORCA_BIN } = {}) {
-  const bin = TOOL_BINS[name] || name
+  let bin = TOOL_BINS[name] || name
   ;({ args, env } = glabHostArgs(name, args, env))
+  // gh and glab off PATH (Orca started from the Dock gets launchd's short PATH, without Homebrew):
+  // where they are installed, as for the AI tools, with their folder first on the PATH they get
+  if ((bin === 'gh' || bin === 'glab') && !programPath(bin, withEnv(env))) {
+    const off = findProgram(bin, { dirs: agentDirs() })
+    if (off) (bin = off), (env = { ...env, PATH: [...new Set([path.dirname(off), ...pathDirs(pathOf(withEnv(env)))])].join(path.delimiter) })
+  }
   // Tools (gh, glab, the AI agents) run on this machine: a repository on a remote host has no folder
   // here, so they start in the temp folder and get what they need from git through their input.
   if (cwd && currentHost() && !localCwd) cwd = os.tmpdir() // localCwd: a folder made on this machine
@@ -2136,8 +2142,10 @@ const AI = {
  *                (install.sh), npm -g, Homebrew (github.com/openai/codex README)
  *   OpenCode     ~/.opencode/bin (opencode.ai/install), npm -g, Homebrew, Scoop, Chocolatey
  *   Copilot      ~/.local/bin and /usr/local/bin (gh.io/copilot-install), WinGet, npm -g, Homebrew
+ *   gh, glab     Homebrew (/opt/homebrew/bin on Apple silicon, /usr/local/bin on Intel), ~/.local/bin, ~/bin
  *                (github.com/github/copilot-cli README)
- * npm -g: %APPDATA%\npm on Windows (npm's default prefix), /usr/local/bin or ~/.npm-global/bin elsewhere.
+ * npm -g: %APPDATA%\npm on Windows (npm's default prefix), /usr/local/bin, ~/.npm-global/bin or nvm's
+ * ~/.nvm/versions/node/<version>/bin elsewhere.
  * The Codex desktop app's own codex.exe is not used: it lies in the app's versioned, protected
  * WindowsApps folder and the app declares no command for other programs.
  */
@@ -2158,12 +2166,24 @@ function agentDirs(platform = process.platform, env = process.env, home = os.hom
   return [
     path.join(home, '.local', 'bin'),
     path.join(home, '.opencode', 'bin'),
+    ...nvmDirs(env, home),
     path.join(home, '.npm-global', 'bin'),
     path.join(home, 'bin'),
     ...(platform === 'darwin' ? ['/opt/homebrew/bin'] : ['/home/linuxbrew/.linuxbrew/bin']),
     '/usr/local/bin',
     '/usr/bin'
   ]
+}
+/** nvm's Node versions, newest first: npm -g puts a CLI there, and nvm adds it to PATH only in a shell. */
+function nvmDirs(env, home) {
+  const root = path.join(env.NVM_DIR || path.join(home, '.nvm'), 'versions', 'node')
+  let names = []
+  try {
+    names = readdirSync(root).filter((n) => /^v\d+\.\d+\.\d+$/.test(n))
+  } catch {}
+  const num = (n) => n.slice(1).split('.').map(Number)
+  names.sort((a, b) => num(b).reduce((d, x, i) => d || x - num(a)[i], 0))
+  return names.map((n) => path.join(root, n, 'bin'))
 }
 /** Windows: the PATH of the current user and of the machine as the registry has them now, with %VARS% filled in. */
 let registryRead = null // { day, p }: read once a day, for every agent at once
