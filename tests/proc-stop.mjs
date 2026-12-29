@@ -139,7 +139,7 @@ const t = setInterval(() => {
     const [svc, cliPid] = fs.readFileSync(pf6, 'utf8').split(' ').map(Number)
     pids.push(cliPid)
     ok(ms11 < 5000 && /timed out after 3 s/.test(r11.stderr), `Orca's CLI past its limit: answers in time (${ms11} ms)`, r11.stderr)
-    await new Promise((r) => setTimeout(r, 1000))
+    await new Promise((r) => setTimeout(r, 1000)) // a while after the CLI was stopped: the program it started must not have been stopped with it
     ok(alive(svc), `Orca's CLI: the program it started (pid ${svc}) is still running`)
     try { process.kill(svc) } catch {}
 
@@ -152,8 +152,9 @@ const t = setInterval(() => {
     const ours = async () => (await promisify(execFile)(systemExe('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-Command', `Get-CimInstance Win32_Process | ? { $_.CommandLine -like '*${url}*' } | % { $_.ProcessId }`], { encoding: 'utf8', windowsHide: true })).stdout.split(/\s+/).filter(Boolean).map(Number).filter((p) => p !== process.pid)
     t0 = Date.now()
     const gitRun = hosts.collect('git', ['ls-remote', url], { timeout: 4000, what: 'git ls-remote', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })
-    await new Promise((r) => setTimeout(r, 1200))
-    const below = await ours()
+    // until git has started its helper, read before git's 4 s limit stops them
+    let below = await ours()
+    for (const end = t0 + 3500; below.length < 2 && Date.now() < end; below = await ours()) await new Promise((r) => setTimeout(r, 100))
     const r9 = await gitRun
     const ms9 = Date.now() - t0
     srv.close()
@@ -173,8 +174,9 @@ const t = setInterval(() => {
     const ours = async () => (await promisify(execFile)('ps', ['-A', '-o', 'pid=,command='], { encoding: 'utf8' })).stdout.split('\n').filter((l) => l.includes(url)).map((l) => +l.trim().split(/\s+/)[0]).filter((p) => p && p !== process.pid)
     let t0 = Date.now()
     const gitRun = hosts.collect('git', ['ls-remote', url], { timeout: 4000, what: 'git ls-remote', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })
-    await new Promise((r) => setTimeout(r, 1200))
-    const below = await ours()
+    // until git has started its helper, read before git's 4 s limit stops them
+    let below = await ours()
+    for (const end = t0 + 3500; below.length < 2 && Date.now() < end; below = await ours()) await new Promise((r) => setTimeout(r, 100))
     const r9 = await gitRun
     const ms9 = Date.now() - t0
     srv.close()
@@ -227,7 +229,7 @@ mod.runProc(${JSON.stringify(sleeper)}, [process.argv[2]], { timeout: 30000 })
       pids.push(tool, w.pid)
       if (how === 'SIGTERM') w.kill('SIGTERM')
       else (w.stdin.end(), w.disconnect())
-      await new Promise((r) => setTimeout(r, 2000))
+      await until(() => !alive(tool), 10000)
       ok(!alive(tool), `worker ended by ${how}: the tool it was running (pid ${tool}) is gone`)
       if (how === 'SIGTERM') ok((await ended) === 'SIGTERM', 'the worker still ends by SIGTERM itself', String(await ended))
       else w.kill('SIGKILL')
