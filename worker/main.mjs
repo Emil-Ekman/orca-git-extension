@@ -1089,13 +1089,13 @@ function labelsOf(raw) {
   return { refs: full.map((r) => r.replace(/^(HEAD -> |tag: )?refs\/(?:heads|tags|remotes)\//, '$1')), remotes: remotes.length ? remotes : undefined }
 }
 
-/**
- * What a person types in the graph's search by file name, as a pathspec pattern: `*` and `?` stay
- * wildcards, a `[` is only itself, so "[id]" finds pages/[id].tsx and not every name with an i or a d.
- */
 /** A path as a .gitignore line that matches only itself: its wildcards, a leading ! or #, trailing spaces escaped. */
 const ignoreLiteral = (p) => p.replace(/[\\[*?!#]/g, '\\$&').replace(/ +$/, (sp) => sp.replace(/ /g, '\\ '))
-const fileSearchGlob = (q) => q.replace(/\[/g, '[[]')
+/**
+ * What a person types in the graph's search by file name, as a pathspec pattern: `*` and `?` stay
+ * wildcards, a `[` (or a backslash) is only itself, so "[id]" finds pages/[id].tsx and not every name with an i or a d.
+ */
+const fileSearchGlob = (q) => q.replace(/[[\\]/g, '[$&]') // a backslash too: [\\] is one, and on Windows git reads it as /
 
 async function logUncached(repo, { all = false, limit = 200, skip = 0, search = '', mode = 'all', ref, file } = {}) {
   const args = [
