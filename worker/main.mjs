@@ -3084,26 +3084,77 @@ async function forgePage(w, via, apiPath, cwd) {
   return { json, link: head.match(/^link:\s*(.*)$/im)?.[1].trim() || '' }
 }
 
+// pages of lists asked at once, over the whole worker (GitHub advises against many requests together)
+const PAGE_AT_ONCE = 5
+let pagesBusy = 0
+const pagesWaiting = []
+async function onePageAtATime(f) {
+  if (pagesBusy >= PAGE_AT_ONCE) await new Promise((r) => pagesWaiting.push(r))
+  else pagesBusy++
+  try {
+    return await f()
+  } finally {
+    const next = pagesWaiting.shift()
+    if (next) next()
+    else pagesBusy--
+  }
+}
+// a list's pages after the first, kept with the stamp (updated_at) of the request they were read at
+const laterPages = new Map()
+const linkRel = (link, rel) => (String(link).split(',').find((p) => new RegExp(`rel="?${rel}"?`).test(p)) || '').match(/<([^>]+)>/)?.[1] || ''
+
 /**
  * Every page of a GitHub/GitLab list, 100 a page, at most `cap` pages. One request when it fits one
- * page; the others, read together, only when the Link header names a last page. Past the cap the
- * newest are kept: the last pages (lists that start with the oldest), or the first ones with
- * `newestFirst`. `key` names the array of an answer that is an object ({ jobs: [...] }).
+ * page; the others only when the Link header says there are more, at most PAGE_AT_ONCE pages at a time
+ * over the worker. With rel="last" the newest are kept past the cap: the last pages (lists that start
+ * with the oldest), or the first ones with `newestFirst`. Without it (GitLab leaves it out of large
+ * lists, cursor lists give only rel="next"), rel="next" is followed page by page up to the cap. `more`:
+ * pages were left. With `stamp` (the request's updated_at) the first page is read again each time and
+ * the others only when the stamp or the number of pages changed. `key` names the array of an answer
+ * that is an object ({ jobs: [...] }).
  */
-async function forgePages(w, via, apiPath, { cap = 10, cwd, key, newestFirst = false } = {}) {
-  const at = (n) => forgePage(w, via, `${apiPath}${apiPath.includes('?') ? '&' : '?'}per_page=100${n > 1 ? `&page=${n}` : ''}`, cwd)
+async function forgePages(w, via, apiPath, { cap = 10, cwd, key, newestFirst = false, stamp } = {}) {
+  const get = (p) => onePageAtATime(() => forgePage(w, via, p, cwd))
+  const at = (n) => get(`${apiPath}${apiPath.includes('?') ? '&' : '?'}per_page=100${n > 1 ? `&page=${n}` : ''}`)
   const items = (r) => {
     const x = key ? r?.json?.[key] : r?.json
     return Array.isArray(x) ? x : []
   }
   const first = await at(1)
-  const lastUrl = first.link.split(',').find((p) => /rel="?last"?/.test(p)) || ''
+  const lastUrl = linkRel(first.link, 'last')
+  const memo = `${w.protocol}|${w.host}|${via}|${apiPath}`
+  const kept = stamp && laterPages.get(memo)
+  const done = (pages, more, last) => {
+    if (stamp) {
+      laterPages.delete(memo)
+      laterPages.set(memo, { stamp, last, pages: pages.slice(1) })
+      if (laterPages.size > 100) laterPages.delete(laterPages.keys().next().value)
+    }
+    const list = (!newestFirst && more && lastUrl ? pages.slice(1) : pages).flatMap(items)
+    return Object.assign(list, { more })
+  }
+  if (!lastUrl) {
+    let next = linkRel(first.link, 'next')
+    if (!next) return items(first)
+    if (kept && kept.stamp === stamp && kept.last === 'next') return Object.assign([first, ...kept.pages].flatMap(items), { more: kept.more })
+    // only rel="next": followed one by one (its URL, which a cursor list needs), up to the cap
+    const pages = [first]
+    while (next && pages.length < cap) {
+      const u = new URL(next)
+      const r = await get(u.pathname.replace(/^\/api\/v[34](?=\/)/, '') + u.search)
+      pages.push(r)
+      next = linkRel(r.link, 'next')
+    }
+    const out = done(pages, !!next, 'next')
+    laterPages.get(memo) && (laterPages.get(memo).more = !!next)
+    return out
+  }
   const last = +(lastUrl.match(/[?&]page=(\d+)/)?.[1] || 1)
   if (last < 2) return items(first)
+  if (kept && kept.stamp === stamp && kept.last === last) return done([first, ...kept.pages], last > cap, last)
   const wanted = newestFirst ? [2, Math.min(cap, last)] : [Math.max(2, last - cap + 1), last]
   const rest = await Promise.all(Array.from({ length: Math.max(0, wanted[1] - wanted[0] + 1) }, (_, i) => at(wanted[0] + i)))
-  const pages = !newestFirst && last > cap ? rest : [first, ...rest]
-  return Object.assign(pages.flatMap(items), { more: last > cap })
+  return done([first, ...rest], last > cap, last)
 }
 
 const PERSON = /^[\w.-]{1,100}$/
@@ -5106,7 +5157,7 @@ async function reviewApprovals(it) {
   if (it.provider === 'bitbucket') return it.approvedCount == null ? null : { myApproved: !!it.myApproved, approvedCount: it.approvedCount, approvalsRequired: null }
   const { w, via } = await itemTarget(it)
   if (w.kind === 'github') {
-    const list = await forgePages(w, via, `/repos/${w.path}/pulls/${w.number}/reviews`)
+    const list = await forgePages(w, via, `/repos/${w.path}/pulls/${w.number}/reviews`, { stamp: it.updated ? String(it.updated) : undefined })
     const latest = new Map()
     for (const r of Array.isArray(list) ? list : []) if (r.user?.login && r.state !== 'COMMENTED' && r.state !== 'PENDING') latest.set(r.user.login, r.state)
     return { myApproved: !!it.me && latest.get(it.me) === 'APPROVED', approvedCount: [...latest.values()].filter((s) => s === 'APPROVED').length, approvalsRequired: null }
@@ -5366,10 +5417,12 @@ async function reviewDetail(it) {
   if (w.kind === 'bitbucket') return bitbucketDetail(w, it)
   if (w.kind === 'github') {
     const get = (p) => forgeCall(w, via, 'GET', p)
-    const all = (p) => forgePages(w, via, p)
     const base = `/repos/${w.path}`
+    // the request first: the lists' later pages are read again only when it changed (its updated_at)
+    const pr0 = await get(`${base}/pulls/${w.number}`)
+    const all = (p) => forgePages(w, via, p, { stamp: pr0?.updated_at || undefined })
     const [pr, reviews, issueComments, lineComments, commits, meU] = await Promise.all([
-      get(`${base}/pulls/${w.number}`),
+      pr0,
       soft(all(`${base}/pulls/${w.number}/reviews`)),
       soft(all(`${base}/issues/${w.number}/comments`)),
       soft(all(`${base}/pulls/${w.number}/comments`)),
@@ -5421,11 +5474,13 @@ async function reviewDetail(it) {
       commits: (Array.isArray(commits) ? commits : []).map((c) => ({ sha: c.sha, subject: String(c.commit?.message || '').split('\n')[0], author: c.commit?.author?.name || c.author?.login || '', at: t(c.commit?.author?.date) }))
     }
   }
+  const mr0 = await gitlabGet(w, via, w.mr)
+  const stamp = mr0?.updated_at || undefined
   const [mr, approvals, notes, commits, meU] = await Promise.all([
-    gitlabGet(w, via, w.mr),
+    mr0,
     soft(gitlabGet(w, via, `${w.mr}/approvals`)),
-    soft(forgePages(w, via, `/${w.mr}/notes?sort=desc&order_by=created_at`, { newestFirst: true })),
-    soft(forgePages(w, via, `/${w.mr}/commits`, { newestFirst: true })),
+    soft(forgePages(w, via, `/${w.mr}/notes?sort=desc&order_by=created_at`, { newestFirst: true, stamp })),
+    soft(forgePages(w, via, `/${w.mr}/commits`, { newestFirst: true, stamp })),
     soft(gitlabGet(w, via, 'user'))
   ])
   if (!mr) throw new GitError('could not read the merge request')
@@ -5536,7 +5591,7 @@ function gitlabChangeDiff(c) {
 }
 
 // gh pr diff / GitHub's diff media type refuses a pull request past its size (HTTP 406, "too_large")
-const GH_DIFF_TOO_BIG = /\b406\b|too_large|diff exceeded the maximum/i
+const GH_DIFF_TOO_BIG = /\bHTTP 406\b|the diff exceeded the maximum/i
 /**
  * A GitHub pull request's diff from its files, 100 a page (GitHub lists 3,000 at most), for one too
  * large for the diff media type. A changed file without a patch (too large, or binary) is in cutFiles.
