@@ -65,7 +65,12 @@ const orca = {
   commands: { register() {} },
   events: { on() {} },
   log() {},
-  host: { has: () => false, async call() { return {} } }
+  host: {
+    has: (n) => n === 'settings.get' || n === 'settings.set',
+    async call(n) {
+      return n === 'settings.get' ? { settings: {} } : {}
+    }
+  }
 }
 try {
   const mod = await import(pathToFileURL(path.resolve(ROOT, '../worker/main.mjs')).href)

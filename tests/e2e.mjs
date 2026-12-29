@@ -69,7 +69,10 @@ activate({
 })
 
 // ---------- browser ----------
-browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ['--window-size=1500,900'] })
+// headless Chrome on Linux has no pointer that hovers (matchMedia('(hover: none)') is true there), so the
+// panel rightly shows no tooltips: give it the mouse a Linux desktop has (hover 2 = hover, pointer 4 = fine)
+const linuxMouse = process.platform === 'linux' ? ['--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4'] : []
+browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ['--window-size=1500,900', ...linuxMouse] })
 const page = await browser.newPage()
 await page.setViewport({ width: 1500, height: 900 })
 const consoleErrors = []
