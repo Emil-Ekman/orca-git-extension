@@ -1151,6 +1151,8 @@ try {
     // the search by file name: "[id]" is those characters; * and ? stay wildcards
     const s1 = await search('[id]')
     ok(s1.includes('change id') && s1.includes('add both') && !s1.includes('change i only'), 'file search for [id] finds pages/[id].tsx, not every name with an i or a d', s1.join())
+    const s4 = await search('pages\\[id')
+    ok(s4.includes('change id') && !s4.includes('change i only'), 'file search: a backslash is a folder separator (pages\\[id)', s4.join())
     const s2 = await search('pages/?.tsx')
     ok(s2.includes('change i only') && !s2.includes('change slug'), 'file search keeps ? as one character', s2.join())
     const s3 = await search('[s*g]')

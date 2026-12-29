@@ -122,19 +122,22 @@ export function collect(bin, argv, { cwd, env, input, timeout = 30_000, signal, 
     const onAbort = () => stop(`${what} was cancelled`)
     signal?.addEventListener('abort', onAbort)
     child.stdout.on('data', (d) => {
+      if (settled) return // answered already: what still comes is read and dropped
       size += d.length
       if (size > maxBytes) stop(`${what} output too large`)
       else out.push(d)
     })
-    child.stderr.on('data', (d) => err.push(d))
+    child.stderr.on('data', (d) => settled || err.push(d))
     child.on('error', (e) => (spawnError = e))
     function finish(code = child.exitCode) {
       if (settled) return
       settled = true
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
-      child.stdout.destroy()
-      child.stderr.destroy()
+      // Stopped with its tree: nothing is left to write to these. Stopped with kill() only (a git that
+      // writes goes on in the background on Windows): its pipes stay open and are drained until it closes
+      // them, so it, or a hook that prints, never fails on a closed pipe in the middle of a write.
+      if (tree || !killedFor) release(child)
       resolve({ code, out: Buffer.concat(out), err: Buffer.concat(err).toString('utf8').trim(), killedFor, spawnError })
     }
     child.on('close', (code) => finish(code))
@@ -237,6 +240,11 @@ export function spawnProgram(bin, args, opts = {}) {
 }
 /** How long a stopped program's pipes may stay open before we answer without them. */
 export const STOP_GRACE = 1500
+/** Close our ends of a program's output pipes. */
+export function release(child) {
+  child.stdout?.destroy()
+  child.stderr?.destroy()
+}
 /**
  * Stop a program we started, and what it started. On Windows `kill()` ends only the process itself:
  * a .cmd tool runs through cmd.exe, git runs git-remote-https or ssh, and those would go on (holding

@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { baseEnv, collect as collectProc, stopProgram, STOP_GRACE, findProgram, forgetPrograms, pathDirs, pathOf, programPath, spawnProgram, terminalCommand, commandLine, currentHost, fsx, hostKey, hpath, inRepo, isLocator, locator, onHost, parseLocator, remote, findRepos, branchesOf, HostError, setDestinationResolver, sshDestination, sshConfigAlias, sshConfigAliases, sshResolve, toLocator } from './hosts.mjs'
+import { baseEnv, collect as collectProc, stopProgram, release, STOP_GRACE, findProgram, forgetPrograms, pathDirs, pathOf, programPath, spawnProgram, terminalCommand, commandLine, currentHost, fsx, hostKey, hpath, inRepo, isLocator, locator, onHost, parseLocator, remote, findRepos, branchesOf, HostError, setDestinationResolver, sshDestination, sshConfigAlias, sshConfigAliases, sshResolve, toLocator } from './hosts.mjs'
 
 // Orca starts workers with a minimal environment: git and the Orca CLI get it with the missing folders filled in
 const BASE_ENV = baseEnv()
@@ -151,11 +151,18 @@ function editorEnv(args) {
 }
 /**
  * Git commands that, when stopped, are stopped with what they started (on Windows the real git behind
- * Git's cmd\git.exe, git-remote-https, ssh): they only read, or wait on the network before they write a
- * ref. Any other git that changes things gets `kill()` only, as before: a hard stop of the real git in the
- * middle of a write would leave index.lock behind, where today it goes on and cleans up after itself.
+ * Git's cmd\git.exe, git-remote-https, ssh). Each was run as the worker runs it (GIT_OPTIONAL_LOCKS=0,
+ * LC_ALL=C) in a repository whose file times had changed, and wrote nothing in .git: no index refresh,
+ * no lock file. `diff` is not here: it refreshes .git/index even so. Any other git gets `kill()` only, as
+ * before: on Windows the real git goes on behind Git's cmd\git.exe and cleans up after itself, where a
+ * hard stop in the middle of a write would leave index.lock.
+ * The network ones are here too, because they hang on the network, not on a write. A hard stop of
+ * `fetch` can leave a temporary pack (.git/objects/pack/tmp_pack_*, which gc removes) and, only in the
+ * short moment it updates refs, a ref's .lock; `push` the same for the remote-tracking refs it updates
+ * at the end. That is still better than git and its git-remote-https or ssh going on for as long as the
+ * server holds them, with our answer waiting.
  */
-const GIT_STOP_TREE = new Set(['status', 'log', 'rev-parse', 'for-each-ref', 'show', 'diff', 'diff-tree', 'cat-file', 'ls-files', 'ls-tree', 'name-rev', 'blame', 'check-ignore', 'check-attr', 'merge-base', 'rev-list', 'describe', 'shortlog', 'count-objects', 'grep', 'ls-remote', 'fetch', 'push'])
+const GIT_STOP_TREE = new Set(['status', 'log', 'rev-parse', 'for-each-ref', 'show', 'diff-tree', 'cat-file', 'ls-files', 'ls-tree', 'name-rev', 'blame', 'check-ignore', 'check-attr', 'merge-base', 'rev-list', 'describe', 'shortlog', 'count-objects', 'grep', 'ls-remote', 'fetch', 'push'])
 /** The git command itself, past a leading `--literal-pathspecs` (a read stays a quiet read with it). */
 const gitSub = (args) => (args[0] === '--literal-pathspecs' ? args[1] : args[0])
 function gitOnce(cwd, args, { input, timeout = LOCAL_TIMEOUT, okCodes = [0], signal, env, raw } = {}) {
@@ -804,12 +811,12 @@ async function terminalWorktreesUncached() {
     let settled = false
     const giveUp = () => {
       if (settled) return
-      settled = true
-      child.stdout.destroy()
+      settled = true // its output is still drained: never a closed pipe for what it started
       resolve({})
     }
-    const timer = setTimeout(() => (stopProgram(child), setTimeout(giveUp, STOP_GRACE)), 5000)
-    child.stdout.on('data', (d) => out.push(d))
+    // Orca's CLI: only the CLI itself is stopped (see runProc), never an Orca service it may have started
+    const timer = setTimeout(() => (child.kill(), setTimeout(giveUp, STOP_GRACE)), 5000)
+    child.stdout.on('data', (d) => settled || out.push(d))
     child.on('error', () => ((settled = true), clearTimeout(timer), resolve({})))
     child.on('close', async () => {
       if (settled) return
@@ -1093,9 +1100,10 @@ function labelsOf(raw) {
 const ignoreLiteral = (p) => p.replace(/[\\[*?!#]| (?= *$)/g, '\\$&')
 /**
  * What a person types in the graph's search by file name, as a pathspec pattern: `*` and `?` stay
- * wildcards, a `[` (or a backslash) is only itself, so "[id]" finds pages/[id].tsx and not every name with an i or a d.
+ * wildcards, a `[` is only itself, so "[id]" finds pages/[id].tsx and not every name with an i or a d.
+ * A backslash means a folder (src\app), on every system: it becomes `/`.
  */
-const fileSearchGlob = (q) => q.replace(/[[\\]/g, '[$&]') // a backslash too: [\\] is one, and on Windows git reads it as /
+const fileSearchGlob = (q) => q.replace(/\\/g, '/').replace(/\[/g, '[[]')
 
 async function logUncached(repo, { all = false, limit = 200, skip = 0, search = '', mode = 'all', ref, file } = {}) {
   const args = [
@@ -1597,7 +1605,9 @@ function glabHostArgs(name, args, env) {
   if (i < 0 || !String(args[i + 1] || '').includes(':')) return { args, env }
   return { args: [...args.slice(0, i), ...args.slice(i + 2)], env: { ...env, GITLAB_HOST: args[i + 1] } }
 }
-export function runProc(name, args, { cwd, input, timeout = 60_000, env, raw = false, maxBytes = 0, localCwd = false } = {}) {
+// `tree`: stop what it started too (see stopProgram). Never for Orca's own CLI: it may have started the
+// Orca service that other windows and terminals live in, so only the CLI itself is stopped.
+export function runProc(name, args, { cwd, input, timeout = 60_000, env, raw = false, maxBytes = 0, localCwd = false, tree = name !== ORCA_BIN } = {}) {
   const bin = TOOL_BINS[name] || name
   ;({ args, env } = glabHostArgs(name, args, env))
   // Tools (gh, glab, the AI agents) run on this machine: a repository on a remote host has no folder
@@ -1620,7 +1630,8 @@ export function runProc(name, args, { cwd, input, timeout = 60_000, env, raw = f
     const stop = () => {
       if (stopped) return
       stopped = true
-      stopProgram(child)
+      if (tree) stopProgram(child)
+      else child.kill()
       setTimeout(() => finish(child.exitCode), STOP_GRACE)
     }
     const timer = setTimeout(() => {
@@ -1628,7 +1639,7 @@ export function runProc(name, args, { cwd, input, timeout = 60_000, env, raw = f
       stop()
     }, timeout)
     child.stdout.on('data', (d) => {
-      if (tooLarge) return
+      if (tooLarge || settled) return
       outLen += d.length
       if (maxBytes > 0 && outLen > maxBytes) {
         tooLarge = true
@@ -1638,13 +1649,12 @@ export function runProc(name, args, { cwd, input, timeout = 60_000, env, raw = f
       }
       out.push(d)
     })
-    child.stderr.on('data', (d) => err.push(d))
+    child.stderr.on('data', (d) => settled || err.push(d))
     function finish(code) {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      child.stdout.destroy()
-      child.stderr.destroy()
+      if (tree || !stopped) release(child) // kill() only: what it left running may still write; drained, never a closed pipe
       const buf = tooLarge ? Buffer.alloc(0) : Buffer.concat(out)
       resolve({ code, stdout: raw ? buf : buf.toString('utf8'), stderr: Buffer.concat(err).toString('utf8'), ...(tooLarge ? { tooLarge: true } : {}) })
     }

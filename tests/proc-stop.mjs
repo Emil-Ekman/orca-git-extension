@@ -16,6 +16,20 @@ const W = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gitx-stop-')))
 const win = process.platform === 'win32'
 let fails = 0
 const ok = (c, name, extra = '') => (c || fails++, console.log(`${c ? 'PASS' : 'FAIL'} proc-stop ${name}${!c && extra ? ' :: ' + String(extra).slice(0, 600) : ''}`))
+// Orca's CLI stand-in: starts a separate long-running program (as the CLI may start Orca's service),
+// notes both process numbers, then hangs. Set before the worker is loaded: it reads this once.
+const service = path.join(W, 'service.mjs')
+fs.writeFileSync(service, `setTimeout(() => {}, 30_000)\n`)
+const cli = path.join(W, 'orca-cli.mjs')
+fs.writeFileSync(cli, `import fs from 'node:fs'
+import { spawn } from 'node:child_process'
+const s = spawn(process.execPath, [${JSON.stringify(service)}], { stdio: 'ignore' })
+fs.writeFileSync(process.argv[2], s.pid + ' ' + process.pid)
+setTimeout(() => {}, 10_000)
+`)
+const orcaCmd = path.join(W, win ? 'orca.cmd' : 'orca-cli.mjs')
+if (win) fs.writeFileSync(orcaCmd, `@"${process.execPath}" "${cli}" %*\r\n`)
+process.env.GIT_CONTROL_ORCA_BIN = orcaCmd
 const worker = await import(pathToFileURL(path.resolve(ROOT, '../worker/main.mjs')).href)
 const hosts = await import(pathToFileURL(path.resolve(ROOT, '../worker/hosts.mjs')).href)
 
@@ -92,6 +106,41 @@ try {
     pids.push(p4)
     ok(ms4 < 3000 && r4.killedFor === 'slow was cancelled', `collect: a cancel answers soon (${ms4} ms)`, JSON.stringify(r4.killedFor))
     ok(await until(() => !alive(p4), 2000), `collect: after a cancel the program it started (pid ${p4}) is gone`)
+
+    // a git that writes is stopped with kill() only (tree: false): on Windows it goes on, and its output
+    // pipes stay open and drained, so it (or a hook that prints) finishes its write instead of dying on EPIPE
+    const printer = path.join(W, 'printer.mjs')
+    const marker = path.join(W, 'printer-done')
+    fs.writeFileSync(printer, `import fs from 'node:fs'
+fs.writeFileSync(process.argv[2], String(process.pid))
+let n = 0
+const t = setInterval(() => {
+  process.stdout.write('line ' + n + '\\n'); process.stderr.write('err ' + n + '\\n')
+  if (++n === 20) { clearInterval(t); fs.writeFileSync(${JSON.stringify(marker)}, 'done') }
+}, 200)
+`)
+    const writer = path.join(W, 'writer.cmd')
+    fs.writeFileSync(writer, `@"${process.execPath}" "${printer}" %*\r\n`)
+    const pf5 = path.join(W, 'pid5')
+    t0 = Date.now()
+    const r10 = await hosts.collect(writer, [pf5], { timeout: 1000, what: 'writer', tree: false })
+    const ms10 = Date.now() - t0
+    pids.push(await pidOf(pf5))
+    ok(ms10 < 3000 && r10.killedFor === 'writer timed out after 1 s', `kill() only: answers in time (${ms10} ms)`, JSON.stringify(r10.killedFor))
+    ok(await until(() => fs.existsSync(marker), 6000), 'kill() only: the program that went on still finished its work (its pipes were not closed)')
+
+    // Orca's own CLI: only the CLI is stopped, never a service it started
+    const pf6 = path.join(W, 'pid6')
+    t0 = Date.now()
+    const r11 = await worker.runProc(orcaCmd, [pf6], { timeout: 3000 })
+    const ms11 = Date.now() - t0
+    await pidOf(pf6)
+    const [svc, cliPid] = fs.readFileSync(pf6, 'utf8').split(' ').map(Number)
+    pids.push(cliPid)
+    ok(ms11 < 5000 && /timed out after 3 s/.test(r11.stderr), `Orca's CLI past its limit: answers in time (${ms11} ms)`, r11.stderr)
+    await new Promise((r) => setTimeout(r, 1000))
+    ok(alive(svc), `Orca's CLI: the program it started (pid ${svc}) is still running`)
+    try { process.kill(svc) } catch {}
 
     // git waiting on a server that never answers: git and the helpers it started (git-remote-http) go
     const srv = http.createServer(() => {}).listen(0, '127.0.0.1')
