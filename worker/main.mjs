@@ -2781,7 +2781,7 @@ async function readBodyBytes(res, max) {
 
 const whoCache = new Map() // API + host + the saved login → who that is
 /** Call the GitHub/GitLab REST API with the saved Git login. Resolves the JSON (or text with `raw`). */
-async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total } = {}) {
+async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total, link } = {}) {
   // who the saved login is: asked once per login for five minutes, whoever asks (a replaced login is another key)
   if (method === 'GET' && apiPath === '/user' && !accept && !raw && !total) {
     const cred = await gitCredential(where, cwd).catch(() => null)
@@ -2798,6 +2798,8 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total 
   } catch {}
   // total: GitLab's count of everything a list has (X-Total), with the first page
   if (total) return { json, total: +res.headers.get('x-total') || (Array.isArray(json) ? json.length : 0) }
+  // link: the page and its Link header (rel="last" says how many pages a list has)
+  if (link) return { json, link: res.headers.get('link') || '' }
   return json
 }
 
@@ -3077,6 +3079,110 @@ async function forgeCall(w, via, method, apiPath, body, cwd) {
   return forgeApi(w, method, apiPath.startsWith('/') ? apiPath : '/' + apiPath, { body, cwd })
 }
 
+/** One page of a list and its Link header, through gh/glab (`api -i`) or the saved Git login. */
+async function forgePage(w, via, apiPath, cwd) {
+  if (via !== 'cli') return forgeApi(w, 'GET', apiPath, { cwd, link: true })
+  const bin = w.kind === 'github' ? 'gh' : 'glab'
+  const r = await runProc(bin, ['api', '-i', '--hostname', w.host, '-X', 'GET', apiPath.replace(/^\//, '')], { cwd, timeout: 60_000 })
+  if (r.code !== 0) {
+    const msg = (r.stderr || r.stdout).trim().split('\n').slice(-3).join('\n') || `${bin} api failed`
+    throw Object.assign(new GitError(msg), CLI_NOT_FOUND.test(r.stderr + r.stdout) ? { status: 404 } : {})
+  }
+  // the status line and headers, a blank line, then the body
+  const out = String(r.stdout)
+  const cut = out.search(/\r?\n\r?\n/)
+  const head = cut < 0 ? '' : out.slice(0, cut)
+  const text = cut < 0 ? out : out.slice(cut).trim()
+  let json = null
+  try {
+    json = text ? JSON.parse(text) : null
+  } catch {}
+  return { json, link: head.match(/^link:\s*(.*)$/im)?.[1].trim() || '' }
+}
+
+// pages of lists asked at once, over the whole worker (GitHub advises against many requests together)
+const PAGE_AT_ONCE = 5
+let pagesBusy = 0
+const pagesWaiting = []
+async function onePageAtATime(f) {
+  if (pagesBusy >= PAGE_AT_ONCE) await new Promise((r) => pagesWaiting.push(r))
+  else pagesBusy++
+  try {
+    return await f()
+  } finally {
+    const next = pagesWaiting.shift()
+    if (next) next()
+    else pagesBusy--
+  }
+}
+// a list's pages after the first, kept with the stamp (updated_at) of the request they were read at:
+// 5 minutes at most (an edited comment need not change updated_at), 30 lists, dropped on a Refresh
+const laterPages = new Map()
+const LATER_PAGES_MS = 5 * 60_000
+const pagesNow = () => testHooks.now?.() ?? Date.now()
+const linkRel = (link, rel) => (String(link).split(',').find((p) => new RegExp(`rel="?${rel}"?`).test(p)) || '').match(/<([^>]+)>/)?.[1] || ''
+
+/**
+ * Every page of a GitHub/GitLab list, 100 a page, at most `cap` pages. One request when it fits one
+ * page; the others only when the Link header says there are more, at most PAGE_AT_ONCE pages at a time
+ * over the worker. With rel="last" the newest are kept past the cap: the last pages (lists that start
+ * with the oldest), or the first ones with `newestFirst`. Without it (GitLab leaves it out of large
+ * lists, cursor lists give only rel="next"), rel="next" is followed page by page up to the cap. `more`:
+ * pages were left. With `stamp` (the request's updated_at, or a promise of it, waited for only when
+ * there are more pages, so they are never older than it) the first page is read again each time and
+ * the others only when the stamp or the number of pages changed, or after 5 minutes. `key` names the array of an answer
+ * that is an object ({ jobs: [...] }).
+ */
+async function forgePages(w, via, apiPath, { cap = 10, cwd, key, newestFirst = false, stamp } = {}) {
+  const get = (p) => onePageAtATime(() => forgePage(w, via, p, cwd))
+  const at = (n) => get(`${apiPath}${apiPath.includes('?') ? '&' : '?'}per_page=100${n > 1 ? `&page=${n}` : ''}`)
+  const items = (r) => {
+    const x = key ? r?.json?.[key] : r?.json
+    return Array.isArray(x) ? x : []
+  }
+  const first = await at(1)
+  const lastUrl = linkRel(first.link, 'last')
+  if (!lastUrl && !linkRel(first.link, 'next')) return items(first)
+  if (lastUrl && +(lastUrl.match(/[?&]page=(\d+)/)?.[1] || 1) < 2) return items(first)
+  // more pages: now the stamp
+  stamp = stamp ? await Promise.resolve(stamp).catch(() => undefined) : undefined
+  const memo = `${w.protocol}|${w.host}|${via}|${apiPath}`
+  const old = laterPages.get(memo)
+  const kept = stamp && old && pagesNow() - old.at < LATER_PAGES_MS ? old : null
+  // at: when the later pages were read (kept pages keep theirs: using them does not make them newer)
+  const done = (pages, more, last, at = pagesNow()) => {
+    if (stamp) {
+      laterPages.delete(memo)
+      laterPages.set(memo, { stamp, last, pages: pages.slice(1), at })
+      if (laterPages.size > 30) laterPages.delete(laterPages.keys().next().value)
+    }
+    const list = (!newestFirst && more && lastUrl ? pages.slice(1) : pages).flatMap(items)
+    return Object.assign(list, { more })
+  }
+  if (!lastUrl) {
+    let next = linkRel(first.link, 'next')
+    if (kept && kept.stamp === stamp && kept.last === 'next') return Object.assign([first, ...kept.pages].flatMap(items), { more: kept.more })
+    // only rel="next": followed one by one (its URL, which a cursor list needs), up to the cap
+    const pages = [first]
+    while (next && pages.length < cap) {
+      const u = new URL(next)
+      // the path under the API's own (apiBase: /api/v4, /api/v3 or none), as the other requests give it
+      const root = new URL(apiBase(w)).pathname.replace(/\/+$/, '')
+      const r = await get((root && u.pathname.startsWith(root + '/') ? u.pathname.slice(root.length) : u.pathname) + u.search)
+      pages.push(r)
+      next = linkRel(r.link, 'next')
+    }
+    const out = done(pages, !!next, 'next')
+    laterPages.get(memo) && (laterPages.get(memo).more = !!next)
+    return out
+  }
+  const last = +(lastUrl.match(/[?&]page=(\d+)/)?.[1] || 1)
+  if (kept && kept.stamp === stamp && kept.last === last) return done([first, ...kept.pages], last > cap, last, kept.at)
+  const wanted = newestFirst ? [2, Math.min(cap, last)] : [Math.max(2, last - cap + 1), last]
+  const rest = await Promise.all(Array.from({ length: Math.max(0, wanted[1] - wanted[0] + 1) }, (_, i) => at(wanted[0] + i)))
+  return done([first, ...rest], last > cap, last)
+}
+
 const PERSON = /^[\w.-]{1,100}$/
 /** People of the project who can be assignees/reviewers, plus who "me" is and the project's MR defaults. */
 async function mrPeople(repo, { query = '' } = {}) {
@@ -3114,7 +3220,7 @@ async function mrPeople(repo, { query = '' } = {}) {
   }
   if (w.kind === 'github') {
     const [list, me] = await Promise.all([
-      forgeCall(w, via, 'GET', `/repos/${w.path}/assignees?per_page=100`, null, repo).catch(() => []),
+      forgePages(w, via, `/repos/${w.path}/assignees`, { cwd: repo, cap: 5 }).catch(() => []),
       forgeCall(w, via, 'GET', '/user', null, repo).catch(() => null)
     ])
     const people = (Array.isArray(list) ? list : []).map((u) => ({ id: u.id, username: u.login, name: u.name || u.login, avatar: u.avatar_url || '' }))
@@ -3336,8 +3442,8 @@ async function pipelineJobs(repo, { id, project }) {
   if (w.kind === 'bitbucket') return bitbucketSteps(w, repo, id).catch(pipeGone)
   id = pipeId(id)
   if (w.kind === 'github') {
-    const r = await forgeCall(w, via, 'GET', `/repos/${w.path}/actions/runs/${id}/jobs?per_page=100`, null, repo).catch(pipeGone)
-    return (r?.jobs || []).map((j) => ({
+    const jobs = await forgePages(w, via, `/repos/${w.path}/actions/runs/${id}/jobs`, { cwd: repo, key: 'jobs' }).catch(pipeGone)
+    return (jobs || []).map((j) => ({
       id: j.id,
       name: j.name,
       stage: j.workflow_name || 'jobs',
@@ -3347,7 +3453,7 @@ async function pipelineJobs(repo, { id, project }) {
       steps: (j.steps || []).map((s) => ({ name: s.name, state: PIPE_STATE(s.status, s.status === 'completed' ? s.conclusion : s.status) }))
     }))
   }
-  const list = await forgeCall(w, via, 'GET', `/projects/${projectPath(w.path)}/pipelines/${id}/jobs?per_page=100&include_retried=false`, null, repo).catch(pipeGone)
+  const list = await forgePages(w, via, `/projects/${projectPath(w.path)}/pipelines/${id}/jobs?include_retried=false`, { cwd: repo }).catch(pipeGone)
   return (Array.isArray(list) ? list : [])
     .map((j) => ({ id: j.id, name: j.name, stage: j.stage, state: PIPE_STATE(j.status), duration: j.duration ? Math.round(j.duration) : null, url: j.web_url, allowFailure: !!j.allow_failure }))
     .sort((a, b) => a.id - b.id)
@@ -5077,7 +5183,7 @@ async function reviewApprovals(it) {
   if (it.provider === 'bitbucket') return it.approvedCount == null ? null : { myApproved: !!it.myApproved, approvedCount: it.approvedCount, approvalsRequired: null }
   const { w, via } = await itemTarget(it)
   if (w.kind === 'github') {
-    const list = await forgeCall(w, via, 'GET', `/repos/${w.path}/pulls/${w.number}/reviews?per_page=100`)
+    const list = await forgePages(w, via, `/repos/${w.path}/pulls/${w.number}/reviews`, { stamp: it.updated ? String(it.updated) : undefined })
     const latest = new Map()
     for (const r of Array.isArray(list) ? list : []) if (r.user?.login && r.state !== 'COMMENTED' && r.state !== 'PENDING') latest.set(r.user.login, r.state)
     return { myApproved: !!it.me && latest.get(it.me) === 'APPROVED', approvedCount: [...latest.values()].filter((s) => s === 'APPROVED').length, approvalsRequired: null }
@@ -5338,12 +5444,15 @@ async function reviewDetail(it) {
   if (w.kind === 'github') {
     const get = (p) => forgeCall(w, via, 'GET', p)
     const base = `/repos/${w.path}`
+    // all together; a list's later pages wait for the request (its updated_at: read again only when it changed)
+    const pr0 = get(`${base}/pulls/${w.number}`)
+    const all = (p) => forgePages(w, via, p, { stamp: pr0.then((x) => x?.updated_at || undefined, () => undefined) })
     const [pr, reviews, issueComments, lineComments, commits, meU] = await Promise.all([
-      get(`${base}/pulls/${w.number}`),
-      soft(get(`${base}/pulls/${w.number}/reviews?per_page=100`)),
-      soft(get(`${base}/issues/${w.number}/comments?per_page=100`)),
-      soft(get(`${base}/pulls/${w.number}/comments?per_page=100`)),
-      soft(get(`${base}/pulls/${w.number}/commits?per_page=100`)),
+      pr0,
+      soft(all(`${base}/pulls/${w.number}/reviews`)),
+      soft(all(`${base}/issues/${w.number}/comments`)),
+      soft(all(`${base}/pulls/${w.number}/comments`)),
+      soft(all(`${base}/pulls/${w.number}/commits`)),
       soft(get('/user'))
     ])
     if (!pr) throw new GitError('could not read the pull request')
@@ -5391,11 +5500,13 @@ async function reviewDetail(it) {
       commits: (Array.isArray(commits) ? commits : []).map((c) => ({ sha: c.sha, subject: String(c.commit?.message || '').split('\n')[0], author: c.commit?.author?.name || c.author?.login || '', at: t(c.commit?.author?.date) }))
     }
   }
+  const mr0 = gitlabGet(w, via, w.mr)
+  const stamp = mr0.then((x) => x?.updated_at || undefined, () => undefined) // a failed read: no stamp, never an unhandled rejection
   const [mr, approvals, notes, commits, meU] = await Promise.all([
-    gitlabGet(w, via, w.mr),
+    mr0,
     soft(gitlabGet(w, via, `${w.mr}/approvals`)),
-    soft(gitlabGet(w, via, `${w.mr}/notes?sort=desc&order_by=created_at&per_page=100`)),
-    soft(gitlabGet(w, via, `${w.mr}/commits?per_page=100`)),
+    soft(forgePages(w, via, `/${w.mr}/notes?sort=desc&order_by=created_at`, { newestFirst: true, stamp })),
+    soft(forgePages(w, via, `/${w.mr}/commits`, { newestFirst: true, stamp })),
     soft(gitlabGet(w, via, 'user'))
   ])
   if (!mr) throw new GitError('could not read the merge request')
@@ -5505,6 +5616,42 @@ function gitlabChangeDiff(c) {
   return lines.join('\n')
 }
 
+// gh pr diff / GitHub's diff media type refuses a pull request past its size (HTTP 406, "too_large")
+const GH_DIFF_TOO_BIG = /\bHTTP 406\b|the diff exceeded the maximum/i
+/**
+ * A GitHub pull request's diff from its files, 100 a page (GitHub lists 3,000 at most), for one too
+ * large for the diff media type. A changed file without a patch (too large, or binary) is in cutFiles.
+ */
+async function ghFilesDiff(w, via) {
+  const files = await forgePages(w, via, `/repos/${w.path}/pulls/${w.number}/files`, { cap: 30 })
+  const change = (f) => ({ old_path: f.previous_filename || f.filename, new_path: f.filename, new_file: f.status === 'added', deleted_file: f.status === 'removed', renamed_file: f.status === 'renamed', diff: f.patch || '' })
+  return {
+    diff: files.map((f) => gitlabChangeDiff(change(f))).join('\n'),
+    cut: !!files.more,
+    cutFiles: files.filter((f) => !f.patch && f.changes > 0).map((f) => f.filename)
+  }
+}
+
+// GitLab servers that do not know /diffs (before 15.7): asked through /changes from then on
+const noDiffsApi = new Set()
+/**
+ * A merge request with its changes, as /changes answered it: the request itself and /diffs, 100
+ * files a page (GitLab deprecated /changes in 15.7; it gives up on large ones). A server without
+ * /diffs (its 404 while the request itself was read) is remembered and asked through /changes.
+ */
+async function gitlabDiffs(w, via) {
+  const server = `${w.protocol}://${w.host}`
+  if (noDiffsApi.has(server)) return gitlabGet(w, via, `${w.mr}/changes`)
+  const [mr, diffs] = await Promise.all([gitlabGet(w, via, w.mr), forgePages(w, via, `/${w.mr}/diffs`, { cap: 30 }).catch((e) => e)])
+  if (!mr) return null
+  if (diffs instanceof Error) {
+    if (diffs.status !== 404) throw diffs
+    noDiffsApi.add(server)
+    return gitlabGet(w, via, `${w.mr}/changes`)
+  }
+  return { ...mr, changes: diffs, overflow: !!diffs.more }
+}
+
 /** A pull/merge request's title, description and diff, from its service. */
 async function reviewMaterial(it) {
   const { w, via } = await itemTarget(it)
@@ -5519,16 +5666,17 @@ async function reviewMaterial(it) {
         runProc('gh', ['pr', 'view', it.url, '--json', 'title,body,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner'], { timeout: 60_000 }),
         runProc('gh', ['pr', 'diff', it.url], { timeout: 90_000 })
       ])
-      if (diff.code !== 0) throw new GitError(diff.stderr.trim() || 'gh could not read the diff')
+      const big = diff.code !== 0 && GH_DIFF_TOO_BIG.test(diff.stderr + diff.stdout)
+      if (diff.code !== 0 && !big) throw new GitError(diff.stderr.trim() || 'gh could not read the diff')
       const v = jsonOf(view) || {}
       const headRepo = v.headRepositoryOwner?.login && v.headRepository?.name ? `${v.headRepositoryOwner.login}/${v.headRepository.name}` : null
-      return { title: v.title || '', body: v.body || '', source: v.headRefName, target: v.baseRefName, diff: diff.stdout, headSha: v.headRefOid, headRepo }
+      return { title: v.title || '', body: v.body || '', source: v.headRefName, target: v.baseRefName, diff: diff.stdout, headSha: v.headRefOid, headRepo, ...(big ? await ghFilesDiff(w, via) : {}) }
     }
     const p = `/repos/${w.path}/pulls/${w.number}`
-    const [v, diff] = await Promise.all([forgeApi(w, 'GET', p), forgeApi(w, 'GET', p, { accept: 'application/vnd.github.diff', raw: true })])
-    return { title: v.title || '', body: v.body || '', source: v.head?.ref, target: v.base?.ref, diff, headSha: v.head?.sha, headRepo: v.head?.repo?.full_name || null }
+    const [v, diff] = await Promise.all([forgeApi(w, 'GET', p), forgeApi(w, 'GET', p, { accept: 'application/vnd.github.diff', raw: true }).catch((e) => (e.status === 406 ? null : Promise.reject(e)))])
+    return { title: v.title || '', body: v.body || '', source: v.head?.ref, target: v.base?.ref, diff, headSha: v.head?.sha, headRepo: v.head?.repo?.full_name || null, ...(diff === null ? await ghFilesDiff(w, via) : {}) }
   }
-  const m = await gitlabGet(w, via, `${w.mr}/changes`)
+  const m = await gitlabDiffs(w, via)
   if (!m) throw new GitError('could not read the merge request')
   const rawChanges = m.changes || []
   const diff = rawChanges.map(gitlabChangeDiff).join('\n')
@@ -6783,7 +6931,7 @@ export default function activate(orca) {
     const scopeGlobal = args.scope === 'global'
     if (!repo && !(NO_REPO_OK.has(op) && (scopeGlobal || op === 'init' || op === 'clone')))
       throw new GitError('no repository selected')
-    if (args.fresh) shortMemo.clear() // an explicit Refresh: nothing from the short cache
+    if (args.fresh) shortMemo.clear(), laterPages.clear() // an explicit Refresh: nothing from the short cache
     if (READ_ONLY_OPS.has(op)) return fn(repo, args)
     // Anything that may change the repository: drop the shared short-lived answers before and after.
     shortMemo.clear()
@@ -7088,7 +7236,10 @@ Click to open Git Control`
   })
   orca.panels.handle('mr.people', async ({ repo, query } = {}) => mrPeople(reqPath(repo, 'repo'), { query }))
   orca.panels.handle('mr.setup', async ({ repo, step } = {}) => mrSetup(orca, reqPath(repo, 'repo'), { step }))
-  orca.panels.handle('reviews.list', ({ repo, fresh, quick } = {}) => reviewsList(orca, repo, { fresh, quick: !!quick }))
+  orca.panels.handle('reviews.list', ({ repo, fresh, quick } = {}) => {
+    if (fresh) laterPages.clear() // the Refresh button: the approvals' later pages too
+    return reviewsList(orca, repo, { fresh, quick: !!quick })
+  })
   // Show more under All: the next page of merged ones only
   orca.panels.handle('reviews.moreMerged', ({ repo, page } = {}) => reviewsList(orca, repo, { page, mergedOnly: true }))
   orca.panels.handle('ai.review', async (input = {}) => aiReview(input, await pickAgent(input, 'review')))
@@ -7104,7 +7255,8 @@ Click to open Git Control`
     return { people, singleReviewer }
   })
   orca.panels.handle('reviews.setReviewers', (input = {}) => setReviewers(input))
-  orca.panels.handle('reviews.detail', (input = {}) => reviewDetail(input))
+  // fresh: a Refresh that says so (the request tab's own Refresh sends what its poll sends: the 5 minutes hold there)
+  orca.panels.handle('reviews.detail', (input = {}) => (input.fresh && laterPages.clear(), reviewDetail(input)))
   orca.panels.handle('reviews.checkout', (input = {}) => reviewCheckout(orca, input))
   orca.panels.handle('reviews.queue', ({ items = [], approve = true } = {}) => queueMerges(items, { approve }))
   orca.panels.handle('reviews.queueState', () => mergeQueueState())
