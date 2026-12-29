@@ -2,6 +2,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
+import { StringDecoder } from 'node:string_decoder'
 import os from 'node:os'
 import path from 'node:path'
 import { baseEnv, collect as collectProc, stopProgram, release, STOP_GRACE, findProgram, forgetPrograms, pathDirs, pathOf, programPath, spawnProgram, terminalCommand, commandLine, currentHost, fsx, hostKey, hpath, inRepo, isLocator, locator, onHost, parseLocator, remote, findRepos, branchesOf, HostError, setDestinationResolver, sshDestination, sshConfigAlias, sshConfigAliases, sshResolve, toLocator } from './hosts.mjs'
@@ -181,7 +182,7 @@ function gitOnce(cwd, args, { input, timeout = LOCAL_TIMEOUT, okCodes = [0], sig
     ...editorEnv(args),
     ...env
   }
-  const opts = { input, timeout, signal, maxBytes: 8 * 1024 * 1024, what: `git ${sub}`, tree: !!host || upTo || GIT_STOP_TREE.has(sub), keepFirst: !!upTo } // keep answers well under the 1 MiB-ish budget after trimming
+  const opts = { input, timeout, signal, maxBytes: 8 * 1024 * 1024, what: `git ${sub}`, tree: !!host || GIT_STOP_TREE.has(sub), keepFirst: !!upTo } // keep answers well under the 1 MiB-ish budget after trimming
   // On an SSH host: the same git command line, run there in the repository's folder.
   // A bare repository is used only when named with --git-dir: tracked files can form one in a subfolder
   // of an ordinary clone, and git started there would read its config. Git Control does not open bare
@@ -201,7 +202,7 @@ function gitOnce(cwd, args, { input, timeout = LOCAL_TIMEOUT, okCodes = [0], sig
     if (r.spawnError) throw new GitError(r.spawnError.code === 'ENOENT' ? 'git was not found on PATH' : r.spawnError.message)
     if (r.killedFor) throw new GitError(r.killedFor)
     // upTo (a diff only shown, never applied): what came before the limit, to its last whole line
-    if (r.capped) return trunc(r.out.toString('utf8'), Infinity, true)
+    if (r.capped) return trunc(new StringDecoder('utf8').write(r.out), Infinity, true) // the decoder holds back a character cut in two
     if (host && r.code === 127 && !r.out.length) throw new GitError(`git was not found on ${host} (${r.err || 'command not found'})`)
     if (okCodes.includes(r.code)) return raw ? r.out : r.out.toString('utf8')
     const stdout = r.out.toString('utf8')
@@ -229,12 +230,18 @@ const files = (list) => {
   if (!Array.isArray(list) || !list.length) throw new GitError('no files given')
   return list.map(String)
 }
-/** At most `max` characters, cut after a whole line, ending in the mark the panel looks for; `cut` says the text was cut already. */
+/**
+ * At most `max` characters, ending in the mark the panel looks for; `cut` says the text was cut already.
+ * Cut after a whole line when that keeps at least half; otherwise (a minified file: one long line) inside
+ * the line, never between the two halves of a character.
+ */
 const trunc = (s, max = 400_000, cut = s.length > max) => {
   if (!cut && s.length <= max) return s
-  const head = s.slice(0, max)
+  let head = s.slice(0, max)
   const nl = head.lastIndexOf('\n')
-  return (nl > 0 ? head.slice(0, nl) : head) + '\n… (truncated)'
+  if (nl >= head.length / 2) head = head.slice(0, nl)
+  else if (/[\ud800-\udbff]$/.test(head)) head = head.slice(0, -1)
+  return head + '\n… (truncated)'
 }
 
 // ---------- repository ----------
@@ -2359,11 +2366,11 @@ function aiFailure(a, r) {
 
 async function aiCommitMessage(repo, agent, { instructions = '', scope: want = 'auto' } = {}) {
   const a = agentOf(agent)
-  let diff = want === 'all' ? '' : await git(repo, ['diff', '--cached', '--no-color', '-U2'])
+  let diff = want === 'all' ? '' : await git(repo, ['diff', '--cached', '--no-color', '-U2'], { upTo: true })
   let scope = 'staged changes'
   if (want === 'staged' && !diff.trim()) throw new GitError('Nothing is staged')
   if (!diff.trim()) {
-    diff = await git(repo, ['diff', 'HEAD', '--no-color', '-U2'], { okCodes: [0, 128] })
+    diff = await git(repo, ['diff', 'HEAD', '--no-color', '-U2'], { okCodes: [0, 128], upTo: true })
     scope = 'all uncommitted changes'
   }
   if (!diff.trim()) throw new GitError('There are no changes to describe')
@@ -5756,7 +5763,7 @@ async function aiExplain(input, agent) {
   } else {
     const repo = reqPath(input.repo, 'repo')
     const hash = req(input.hash, 'hash')
-    diff = await git(repo, ['show', '--no-color', '--stat', '--patch', '-U2', '--format=%s%n%n%b', hash])
+    diff = await git(repo, ['show', '--no-color', '--stat', '--patch', '-U2', '--format=%s%n%n%b', hash], { upTo: true })
   }
   if (!diff.trim()) throw new GitError('Nothing to explain')
   const prompt = [
@@ -5883,7 +5890,7 @@ async function aiMrDescription(repo, { target, source, instructions }, agent) {
   const a = agentOf(agent)
   const info = await mrInfo(repo, req(target, 'target branch'), source)
   const base = (await branchRef(repo, info.target, info.remote)) || info.target
-  let diff = await git(repo, ['diff', '--no-color', '-U2', `${base}...${info.sourceRef}`]).catch(() => '')
+  let diff = await git(repo, ['diff', '--no-color', '-U2', `${base}...${info.sourceRef}`], { upTo: true }).catch(() => '')
   if (!diff.trim() && !info.commits.length) throw new GitError(`${info.source} has no changes compared with ${info.target}`)
   if (diff.length > 80_000) diff = diff.slice(0, 80_000) + '\n… (diff truncated)'
   const prompt = [

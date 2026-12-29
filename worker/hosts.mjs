@@ -96,14 +96,16 @@ export function baseEnv() {
  * `maxBytes` stops it when stdout grows past that size. A stopped program is stopped with what it started
  * (see stopProgram), unless `tree` is false: then only the program itself, as `kill()` does.
  * With `keepFirst` the program is stopped the same way at the limit, but the answer is the first
- * `maxBytes` that came, with `capped: true`, instead of an error.
+ * `maxBytes` that came, with `capped: true`, instead of an error. The program is then stopped with its tree
+ * even when `tree` is false (on Linux and macOS it was started in a group of its own for this; a time-out
+ * or cancel still signals only the program itself there, as without keepFirst).
  */
 export function collect(bin, argv, { cwd, env, input, timeout = 30_000, signal, maxBytes = Infinity, what = bin, tree = true, keepFirst = false } = {}) {
   return new Promise((resolve) => {
     let child
     try {
       // a stand-in written in Node (tests, on any OS: Windows cannot run a #!/bin/sh one) runs with Node
-      child = spawnProgram(bin, argv, { cwd: cwd || undefined, windowsHide: true, env, group: tree })
+      child = spawnProgram(bin, argv, { cwd: cwd || undefined, windowsHide: true, env, group: tree || keepFirst })
     } catch (e) {
       return resolve({ code: null, out: Buffer.alloc(0), err: '', killedFor: null, spawnError: e })
     }
@@ -114,10 +116,12 @@ export function collect(bin, argv, { cwd, env, input, timeout = 30_000, signal, 
     let spawnError = null
     let settled = false
     let capped = false
+    let treeStopped = false
     const stop = (why) => {
       if (killedFor) return
       killedFor = why
-      if (tree) stopProgram(child)
+      // keepFirst: the limit stops the tree (the program is still printing); a time-out or cancel stops as `tree` says
+      if ((treeStopped = tree || capped)) stopProgram(child)
       else child.kill()
       setTimeout(finish, STOP_GRACE) // a pipe held open by something that outlived it does not keep us waiting
     }
@@ -145,7 +149,7 @@ export function collect(bin, argv, { cwd, env, input, timeout = 30_000, signal, 
       // Stopped with its tree: nothing is left to write to these. Stopped with kill() only (a git that
       // writes goes on in the background on Windows): its pipes stay open and are drained until it closes
       // them, so it, or a hook that prints, never fails on a closed pipe in the middle of a write.
-      if (tree || !killedFor) release(child)
+      if (treeStopped || !killedFor) release(child)
       resolve({ code, out: Buffer.concat(out), err: Buffer.concat(err).toString('utf8').trim(), killedFor: capped ? null : killedFor, capped, spawnError })
     }
     child.on('close', (code) => finish(code))

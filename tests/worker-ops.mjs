@@ -1319,6 +1319,18 @@ try {
     fs.writeFileSync(path.join(big, 'f.txt'), text(2))
     g(big, 'stash', 'push', '-q')
     ok(cut(await run('stashShow', { ref: 'stash@{0}' })), 'a stash over 8 MB: its first part')
+    // a minified file, one long line: most of it, cut inside the line, never in a character's middle
+    for (const [label, size] of [['1 MB', 1_000_000], ['12 MB', 12_000_000]]) {
+      const f = `min-${size}.js`
+      const one = (c) => ('é' + c.repeat(9)).repeat(size / 10) // a 2-byte character every 10, so a cut can land in one
+      fs.writeFileSync(path.join(big, f), one('a'))
+      g(big, 'add', f)
+      fs.writeFileSync(path.join(big, f), one('b'))
+      const d = await run('diff', { file: f })
+      const body = typeof d === 'string' && d.endsWith('\n… (truncated)') ? d.slice(0, -'\n… (truncated)'.length) : ''
+      ok(body.length >= 390_000 && !body.includes('\ufffd') && /^-(éa{9})+é?a*$/.test(body.split('\n').pop()), `a changed one-line file of ${label}: most of its line, whole characters`, `${typeof d === 'string' ? d.length : JSON.stringify(d)} chars`)
+      g(big, 'rm', '-q', '-f', f)
+    }
     // what changes things is never cut: a large output that is not a diff still fails
     const ls = await run('showFile', { rev: 'HEAD', file: 'f.txt' })
     ok(ls?.ERR ? /too large/.test(ls.ERR) : typeof ls === 'string', 'other reads keep their behaviour', JSON.stringify(ls).slice(0, 200))
