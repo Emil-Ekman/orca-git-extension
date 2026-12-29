@@ -1090,7 +1090,7 @@ function labelsOf(raw) {
 }
 
 /** A path as a .gitignore line that matches only itself: its wildcards, a leading ! or #, trailing spaces escaped. */
-const ignoreLiteral = (p) => p.replace(/[\\[*?!#]/g, '\\$&').replace(/ +$/, (sp) => sp.replace(/ /g, '\\ '))
+const ignoreLiteral = (p) => p.replace(/[\\[*?!#]| (?= *$)/g, '\\$&')
 /**
  * What a person types in the graph's search by file name, as a pathspec pattern: `*` and `?` stay
  * wildcards, a `[` (or a backslash) is only itself, so "[id]" finds pages/[id].tsx and not every name with an i or a d.
