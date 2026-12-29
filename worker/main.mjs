@@ -191,6 +191,10 @@ function gitOnce(cwd, args, { input, timeout = LOCAL_TIMEOUT, okCodes = [0], sig
   const run = host
     ? remote(host, commandLine('git', argv, { cwd, env: gitEnv }), opts)
     : collectProc('git', argv, { ...opts, cwd, env: { ...BASE_ENV, ...gitEnv } })
+  if (!host) {
+    localGits++
+    run.finally(() => localGits--).catch(() => {})
+  }
   return run.then((r) => {
     // everyday reads (status, log, refs…) would bury the commands people ran; keep the ones that change things
     if (!QUIET_GIT.has(sub)) logCmd(args, r.code, Date.now() - t0, host)
@@ -202,6 +206,9 @@ function gitOnce(cwd, args, { input, timeout = LOCAL_TIMEOUT, okCodes = [0], sig
     throw new GitError(r.err || stdout.trim() || `git ${sub} failed (exit ${r.code})`)
   })
 }
+
+/** Git commands of ours running on this machine now: the commit-graph write waits for none. */
+let localGits = 0
 
 const net = { timeout: NET_TIMEOUT }
 const req = (v, name) => {
@@ -1086,7 +1093,60 @@ async function log(repo, opts = {}) {
   let commits
   if (hit && hit.sig === sig) commits = hit.commits
   else commits = remember(logCache, key, { sig, commits: await logUncached(repo, opts) }, 60).commits
+  if (!+opts.skip && !currentHost() && process.env.GIT_CONTROL_COMMIT_GRAPH !== '0') testHooks.commitGraph = new Promise((r) => setTimeout(r, 0)).then(() => commitGraphOnce(repo, common)) // after this answer is on its way
   return applyHead(repo, commits)
+}
+
+/**
+ * The commit-graph file (objects/info/commit-graph, the one `git gc` and `git maintenance` write).
+ * Without it `git log --date-order` walks the whole history before its first line: 0.7 s a page of
+ * the graph on git/git, 1.3-1.6 s on microsoft/vscode, against 0.05-0.25 s with it. A fresh clone has
+ * none until gc runs, so Git Control writes it: in the background, once per repository and start,
+ * after the first page, only on this machine, when none is there and the history has
+ * COMMIT_GRAPH_MIN commits or more, with no other git of ours running. Never when the person turned
+ * it off (core.commitGraph or gc.writeCommitGraph false; GIT_CONTROL_COMMIT_GRAPH=0 turns off only
+ * ours), in a shallow clone, with grafts or replace refs, during a merge, rebase, cherry-pick, revert
+ * or bisect, while gc, maintenance or another commit-graph write holds its lock, or in a folder it
+ * cannot write. Any failure is silent and not tried again until the next start. Git writes the file
+ * to a temporary name and renames it, so a stop leaves the repository as it was; the write is never
+ * stopped by us with its tree (not in GIT_STOP_TREE): on Windows the real git finishes and cleans up.
+ */
+const COMMIT_GRAPH_MIN = 10_000
+const commitGraphTried = new Set()
+export async function commitGraphOnce(repo, common) {
+  if (process.env.GIT_CONTROL_COMMIT_GRAPH === '0' || currentHost() || commitGraphTried.has(common)) return false
+  commitGraphTried.add(common)
+  try {
+    const P = path
+    const out = (args) => git(repo, args).then((o) => o.trim(), () => '')
+    const [objects, dir, shallow, cfg, replace] = await Promise.all([
+      out(['rev-parse', '--git-path', 'objects']),
+      gitDir(repo),
+      out(['rev-parse', '--is-shallow-repository']),
+      out(['config', '--type=bool', '--get-regexp', '^(core\\.commitgraph|gc\\.writecommitgraph)$']),
+      out(['for-each-ref', '--count=1', '--format=x', process.env.GIT_REPLACE_REF_BASE || 'refs/replace/'])
+    ])
+    if (!objects || shallow !== 'false' || /\sfalse$/m.test(cfg) || replace) return false
+    const obj = P.resolve(repo, objects)
+    const info = P.join(obj, 'info')
+    const has = (f) => existsSync(f)
+    const busy = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG'].some((f) => has(P.join(dir, f)))
+    if (busy || has(P.join(common, 'info', 'grafts')) || has(P.join(common, 'gc.pid')) || has(P.join(obj, 'maintenance.lock'))) return false
+    if (has(P.join(info, 'commit-graph')) || has(P.join(info, 'commit-graphs')) || has(P.join(info, 'commit-graph.lock'))) return false
+    await fsp.access(has(info) ? info : obj, fsp.constants.W_OK)
+    const count = +(await out(['rev-list', '--count', ...ALL_REFS])) || 0
+    if (count < (testHooks.commitGraphMin ?? COMMIT_GRAPH_MIN)) return false
+    for (let waited = 0; localGits > 0; waited += 250) {
+      if (waited > 30_000) return false
+      await new Promise((r) => setTimeout(r, 250))
+    }
+    if (has(P.join(info, 'commit-graph')) || has(P.join(common, 'gc.pid'))) return false
+    // GIT_NO_LAZY_FETCH: in a partial clone a missing object is never fetched from the network for this
+    await git(repo, ['-c', 'core.commitGraph=true', 'commit-graph', 'write', '--reachable', '--no-progress'], { timeout: 5 * 60_000, env: { GIT_NO_LAZY_FETCH: '1' } })
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** A commit's labels from a full %D, short as the panel shows them; `remotes` says which are remote branches (a local one can have the same name). */

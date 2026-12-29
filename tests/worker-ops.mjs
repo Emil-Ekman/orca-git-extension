@@ -1164,6 +1164,103 @@ try {
     ok(left.includes('pages/newi.tsx') && !left.some((l) => /new\[id\]|!new|#new/.test(l)), 'ignore by path: that file only, even with [ ], a leading ! or #', left.join())
   }
 
+  // ---------- the commit-graph file: written once in the background after the graph's first page ----------
+  {
+    worker.testHooks.commitGraphMin = 4 // the real limit is 10,000 commits
+    const mk = (name, n = 6) => {
+      const d = path.join(W, name)
+      g(W, 'init', '-q', d)
+      for (let i = 0; i < n; i++) {
+        fs.writeFileSync(path.join(d, 'f.txt'), `${i}\n`)
+        g(d, 'add', '.')
+        // a clock that goes back: a parent may still never come after its child
+        g(d, '-c', `user.name=T`, 'commit', '-qm', `c${i}`, `--date=${i === 3 ? '2001-01-01' : `2020-01-0${i + 1}`}T00:00:00`)
+      }
+      if (n > 1) {
+        g(d, 'switch', '-q', '-c', 'side', 'HEAD~2'); fs.writeFileSync(path.join(d, 's.txt'), 's'); g(d, 'add', '.'); g(d, 'commit', '-qm', 'side')
+        g(d, 'switch', '-q', 'main'); g(d, 'merge', '-q', '--no-ff', '-m', 'merge side', 'side')
+      }
+      return d
+    }
+    const info = (d) => path.join(d, '.git', 'objects', 'info')
+    const written = (d) => fs.existsSync(path.join(info(d), 'commit-graph')) || fs.existsSync(path.join(info(d), 'commit-graphs'))
+    const graph = async (d, all) => {
+      const r = await handlers.git({ repo: d, op: 'log', args: { all, limit: 300, fresh: true } })
+      await worker.testHooks.commitGraph
+      return r
+    }
+    const shape = (cs) => JSON.stringify(cs.map((c) => [c.hash, c.parents, c.subject, c.refs]))
+    const parentsAfter = (cs) => cs.every((c, i) => c.parents.every((p) => cs.findIndex((x) => x.hash === p) > i))
+    {
+      const d = mk('cg-yes')
+      g(d, 'tag', 'v1', 'HEAD~1')
+      const had = written(d)
+      const before = [await graph(d, false)]
+      before.push(await handlers.git({ repo: d, op: 'log', args: { all: true, limit: 300 } }))
+      ok(!had && written(d), 'commit-graph: written after the first page of a long enough history', fs.readdirSync(info(d)).join())
+      ok((() => { try { return g(d, 'commit-graph', 'verify'), true } catch { return false } })(), 'commit-graph: git verifies it')
+      g(d, 'update-ref', 'refs/heads/zz', 'HEAD') // a new fingerprint: read again, now with the file
+      g(d, 'update-ref', '-d', 'refs/heads/zz')
+      const after = [await graph(d, false), await graph(d, true)]
+      ok(shape(before[0]) === shape(after[0]) && shape(before[1]) === shape(after[1]) && after.every(parentsAfter), 'commit-graph: the graph has the same order and content with it, parents after children', shape(after[0]))
+      ok(after[1].length === 8, 'commit-graph: every commit is listed', String(after[1].length))
+    }
+    const none = async (name, setup, what) => {
+      const d = mk(name)
+      await setup?.(d)
+      await graph(d, true).catch(() => {})
+      ok(!written(d), `commit-graph: none written ${what}`, fs.existsSync(info(d)) ? fs.readdirSync(info(d)).join() : '')
+      return d
+    }
+    await none('cg-short', (d) => { worker.testHooks.commitGraphMin = 100 }, 'for a short history')
+    worker.testHooks.commitGraphMin = 4
+    await none('cg-core-off', (d) => g(d, 'config', 'core.commitGraph', 'false'), 'with core.commitGraph=false')
+    await none('cg-gc-off', (d) => g(d, 'config', 'gc.writeCommitGraph', 'false'), 'with gc.writeCommitGraph=false')
+    await none('cg-replace', (d) => g(d, 'replace', '--graft', 'HEAD', 'HEAD~2'), 'with a replace ref')
+    await none('cg-grafts', (d) => (fs.mkdirSync(path.join(d, '.git', 'info'), { recursive: true }), fs.writeFileSync(path.join(d, '.git', 'info', 'grafts'), g(d, 'rev-parse', 'HEAD') + '\n')), 'with grafts')
+    await none('cg-gc', (d) => fs.writeFileSync(path.join(d, '.git', 'gc.pid'), '1 other-pc'), 'while gc holds its lock')
+    await none('cg-lock', (d) => (fs.mkdirSync(info(d), { recursive: true }), fs.writeFileSync(path.join(info(d), 'commit-graph.lock'), '')), 'while another write holds the commit-graph lock')
+    await none('cg-merge', (d) => {
+      g(d, 'switch', '-q', '-c', 'other', 'HEAD~1'); fs.writeFileSync(path.join(d, 'f.txt'), 'other'); g(d, 'commit', '-qam', 'other'); g(d, 'switch', '-q', 'main')
+      fs.writeFileSync(path.join(d, 'f.txt'), 'main'); g(d, 'commit', '-qam', 'main side')
+      try { g(d, 'merge', 'other') } catch {}
+      if (!fs.existsSync(path.join(d, '.git', 'MERGE_HEAD'))) throw new Error('no merge under way')
+    }, 'while a merge is under way')
+    await none('cg-off', () => { process.env.GIT_CONTROL_COMMIT_GRAPH = '0' }, 'with GIT_CONTROL_COMMIT_GRAPH=0')
+    delete process.env.GIT_CONTROL_COMMIT_GRAPH
+    {
+      const src = mk('cg-src')
+      const d = path.join(W, 'cg-shallow')
+      g(W, 'clone', '-q', '--depth=5', pathToFileURL(src).href, d)
+      await graph(d, true)
+      ok(!written(d), 'commit-graph: none written in a shallow clone')
+    }
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      const d = await none('cg-readonly', (d) => {
+        fs.mkdirSync(info(d), { recursive: true })
+        fs.chmodSync(info(d), 0o555)
+      }, 'in a folder it cannot write')
+      fs.chmodSync(info(d), 0o755)
+    }
+    {
+      // once per repository: removed again, it is not written a second time until the next start
+      const d = mk('cg-once')
+      await graph(d, false)
+      const first = written(d)
+      for (const f of fs.readdirSync(info(d))) if (f.startsWith('commit-graph')) fs.rmSync(path.join(info(d), f), { recursive: true })
+      g(d, 'update-ref', 'refs/heads/zz', 'HEAD')
+      await graph(d, false)
+      ok(first && !written(d), 'commit-graph: tried once per repository and start')
+      // a linked worktree writes into the shared objects, and only once for both
+      const wt = path.join(W, 'cg-wt')
+      const m = mk('cg-main')
+      g(m, 'worktree', 'add', '-q', wt, 'side')
+      await graph(wt, false)
+      ok(written(m), 'commit-graph: a linked worktree writes into the repository it shares')
+    }
+    worker.testHooks.commitGraphMin = undefined
+  }
+
   // ---------- a remote's project path with "." or ".." parts is not taken ----------
   for (const url of ['https://github.com/a/../../user/repos', 'git@gitlab.com:g/./p.git', 'https://h.example/g/..']) ok(worker.parseRemote(url) === null, `parseRemote refuses ${url}`)
   ok(worker.parseRemote('https://gitlab.com/g/sub.group/p..x.git')?.path === 'g/sub.group/p..x', 'parseRemote keeps dots inside names')

@@ -147,6 +147,7 @@ jobs:
               run github-ratelimit node github-ratelimit.mjs
               run login-safety node login-safety.mjs
               run pipelines-perf node pipelines-perf.mjs --check
+              run graph-perf node graph-perf.mjs --check
               run tag-many node tag-many.mjs
               run ai-review-local node ai-review-local.mjs
               run ai-agents node ai-agents.mjs
