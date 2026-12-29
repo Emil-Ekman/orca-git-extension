@@ -2142,8 +2142,8 @@ const AI = {
  *                (install.sh), npm -g, Homebrew (github.com/openai/codex README)
  *   OpenCode     ~/.opencode/bin (opencode.ai/install), npm -g, Homebrew, Scoop, Chocolatey
  *   Copilot      ~/.local/bin and /usr/local/bin (gh.io/copilot-install), WinGet, npm -g, Homebrew
- *   gh, glab     Homebrew (/opt/homebrew/bin on Apple silicon, /usr/local/bin on Intel), ~/.local/bin, ~/bin
  *                (github.com/github/copilot-cli README)
+ *   gh, glab     Homebrew (/opt/homebrew/bin on Apple silicon, /usr/local/bin on Intel), ~/.local/bin, ~/bin
  * npm -g: %APPDATA%\npm on Windows (npm's default prefix), /usr/local/bin, ~/.npm-global/bin or nvm's
  * ~/.nvm/versions/node/<version>/bin elsewhere.
  * The Codex desktop app's own codex.exe is not used: it lies in the app's versioned, protected
