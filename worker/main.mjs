@@ -355,8 +355,50 @@ async function namedWorkspaces(orca, rows) {
       const repoName = P.basename(/[\\/]\.git$/i.test(c) ? P.dirname(c) : c).replace(/\.git$/i, '')
       return { repoName, main: !!top && P.resolve(P.dirname(c)).toLowerCase() === P.resolve(top).toLowerCase() }
     })).catch(() => null)
-    return { ...w, ...info }
+    const row = { ...w, ...info }
+    if (!row.repoName && (await plainFolder(row))) row.plain = true // the picker leaves it out
+    return row
   }))
+}
+/**
+ * A folder workspace with nothing for Git Control (Orca also lists a bot's home folder as one): Git calls
+ * it no repository, it has no .git of its own and holds no repository. Where Git fails for another reason
+ * (its owner, a damaged .git, a timeout) it is not plain, so its row stays and shows the error.
+ * The repository picker and the overview both go by this.
+ */
+const isPlainFolder = (w, inside) => w.kind === 'folder' && !!inside?.plain && !inside.children.length
+// this computer's folder workspaces → { m: the folder's mtime when looked at, plain }
+const plainFolders = new Map()
+/**
+ * isPlainFolder for a workspace on this computer (a server's folders keep their rows: no new wait there).
+ * A folder that changed since (git init, a clone into it) is looked at again at once, not a minute later.
+ */
+async function plainFolder(w) {
+  if (w.kind !== 'folder' || !w.path || isLocator(w.path)) return false
+  const p = path.resolve(w.path)
+  let m
+  try {
+    m = statSync(p).mtimeMs
+  } catch {
+    return false // gone: the row stays with its error
+  }
+  const changed = plainFolders.get(p)?.m !== m
+  if (changed) workspaceNames.delete(hostKey(p)) // named again too, now that it may be a repository
+  const plain = isPlainFolder(w, await reposInside(p, { fresh: changed }).catch(() => null))
+  remember(plainFolders, p, { m, plain }, 200)
+  return plain
+}
+/** The last verdict of plainFolder, without waiting: only while the folder has not changed since. */
+function knownPlain(w) {
+  if (w.kind !== 'folder' || !w.path || isLocator(w.path)) return false
+  const p = path.resolve(w.path)
+  const seen = plainFolders.get(p)
+  if (!seen?.plain) return false
+  try {
+    return statSync(p).mtimeMs === seen.m
+  } catch {
+    return false
+  }
 }
 
 // ---------- SSH hosts ----------
@@ -4514,7 +4556,7 @@ async function reposOverview(workspaces, scan, { servers = true } = {}) {
       }
       // a plain folder that is no repository and holds none (Orca also lists a bot's home folder as a
       // workspace) has nothing to show. When Git failed there for another reason the row stays, with its error
-      if (inside?.plain && !inside.children.length && w.kind === 'folder') continue
+      if (isPlainFolder(w, inside)) continue
     }
     rows.set(key(w.path), { path: w.path, name: w.repoName || path.posix.basename(String(w.path).replace(/\\/g, '/')), workspace: w.name || '', main: w.main !== false, source: 'orca', ...onServer(w) })
   }
@@ -6588,7 +6630,14 @@ export default function activate(orca) {
   let lastRepo = null
   async function resolveFocused(withNames = false) {
     const { rows, scanFailed } = await listWorkspaces(orca)
-    const workspaces = withNames ? await namedWorkspaces(orca, rows) : rows
+    let workspaces = rows
+    if (withNames) workspaces = await namedWorkspaces(orca, rows)
+    else {
+      // what is known of plain folders already, without waiting; the rest is looked at in the background,
+      // so the picker can leave them out when it opens (asking for names there would only come after)
+      workspaces = rows.map((w) => (knownPlain(w) ? { ...w, plain: true } : w))
+      pool(rows.filter((w) => !w.repoName), 4, (w) => plainFolder(w).catch(() => {})).catch(() => {}) // this computer's folders only; kept a minute
+    }
     let focused = null
     let unknown = false // Orca names a workspace, and it is none of these
     let ctx = null
