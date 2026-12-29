@@ -225,10 +225,6 @@ function cmdWord(s) {
   return /^[\w\-.=:/\\,+@]+$/.test(s) ? s : `"${s}"`
 }
 const systemExe = (exe) => path.join(process.env.SystemRoot || process.env.windir || 'C:\\Windows', 'System32', exe)
-/**
- * Start a program by its full path (see findProgram); throws ENOENT when there is none. A .cmd or
- * .bat file runs through cmd.exe, from System32, with the path and each argument quoted.
- */
 // The groups of programs still running (Linux, macOS). A program that leads its own group no longer
 // gets a signal sent to the worker's group, so they are stopped when the worker ends: on its exit, on
 // SIGTERM, SIGINT or SIGHUP, and when its IPC channel closes. A SIGKILL to the worker cannot be caught.
@@ -256,6 +252,10 @@ function watchExit() {
     process.on(sig, on)
   }
 }
+/**
+ * Start a program by its full path (see findProgram); throws ENOENT when there is none. A .cmd or
+ * .bat file runs through cmd.exe, from System32, with the path and each argument quoted.
+ */
 export function spawnProgram(bin, args, { group = false, ...opts } = {}) {
   // group (Linux, macOS): the program leads a process group of its own, so that stopProgram reaches
   // what it starts as well
