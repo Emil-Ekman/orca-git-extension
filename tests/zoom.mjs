@@ -134,25 +134,40 @@ async function until(fn, label, ms = 8000) {
 }
 const exists = (sel) => page.$(sel).then(Boolean)
 const zoomOf = () => page.evaluate(() => document.documentElement.style.zoom || '1')
+// The page steps its zoom 200 ms after the key (it first sees whether Orca zoomed the window), so a
+// busy machine can take longer: read the zoom until it is what the check wants and has then not changed
+// for 400 ms (a second step would come 200 ms after the first), and return the value it settled on.
+// At the deadline, the last value read.
+const zoomAfter = async (ok, ms = 5000) => {
+  const end = Date.now() + ms
+  let z = await zoomOf()
+  let since = Date.now()
+  while (Date.now() < end && !(ok(z) && Date.now() - since >= 400)) {
+    await sleep(50)
+    const n = await zoomOf()
+    if (n !== z) (z = n), (since = Date.now())
+  }
+  return z
+}
 const check = (ok, label, extra = '') => (results.push([ok, label]), console.log(ok ? 'PASS' : 'FAIL', label, extra))
 await page.goto('http://gitx.test/tab.html', { waitUntil: 'domcontentloaded' })
 await until(() => page.$$eval('.commit-row', (r) => r.length >= 3), 'graph rows')
 await page.mouse.click(700, 500)
-const key = async (mod, k) => { await page.keyboard.down(mod); await page.keyboard.press(k); await page.keyboard.up(mod); await sleep(350) }
-await key('Control', 'Equal'); check((await zoomOf()) === '1.1', 'Ctrl+= zooms in to 110%', await zoomOf())
+const key = async (mod, k, want) => { await page.keyboard.down(mod); await page.keyboard.press(k); await page.keyboard.up(mod); return zoomAfter((z) => z === want) }
+let z = await key('Control', 'Equal', '1.1'); check(z === '1.1', 'Ctrl+= zooms in to 110%', z)
 check((await page.$eval('.zoom-badge', (b) => b.textContent).catch(() => '')) === '110%', 'badge shows 110%')
-await key('Control', 'Equal'); check((await zoomOf()) === '1.25', 'again: 125%', await zoomOf())
-await key('Control', 'Minus'); check((await zoomOf()) === '1.1', 'Ctrl+- : 110%', await zoomOf())
-await key('Control', 'Digit0'); check((await zoomOf()) === '1', 'Ctrl+0 resets', await zoomOf())
-await key('Meta', 'Equal'); check((await zoomOf()) === '1.1', 'Cmd+= (macOS) zooms in', await zoomOf())
-await key('Meta', 'NumpadAdd'); check((await zoomOf()) === '1.25', 'Cmd+Numpad+ zooms in', await zoomOf())
-await key('Meta', 'Digit0')
-await page.keyboard.down('Control'); await page.mouse.wheel({ deltaY: -100 }); await page.keyboard.up('Control'); await sleep(150)
-check((await zoomOf()) === '1.1', 'Ctrl+wheel up zooms in', await zoomOf())
-await page.keyboard.down('Control'); for (let i = 0; i < 10; i++) await page.mouse.wheel({ deltaY: -5 }); await page.keyboard.up('Control'); await sleep(150)
-const pz = +(await zoomOf()); check(pz > 1.3 && pz < 2.1, 'pinch (small ctrl-wheel deltas) zooms smoothly', pz)
-await key('Control', 'Digit0'); await key('Control', 'Equal'); await key('Control', 'Equal'); await key('Control', 'Equal') // 150%
-check((await zoomOf()) === '1.5', 'at 150%', await zoomOf())
+z = await key('Control', 'Equal', '1.25'); check(z === '1.25', 'again: 125%', z)
+z = await key('Control', 'Minus', '1.1'); check(z === '1.1', 'Ctrl+- : 110%', z)
+z = await key('Control', 'Digit0', '1'); check(z === '1', 'Ctrl+0 resets', z)
+z = await key('Meta', 'Equal', '1.1'); check(z === '1.1', 'Cmd+= (macOS) zooms in', z)
+z = await key('Meta', 'NumpadAdd', '1.25'); check(z === '1.25', 'Cmd+Numpad+ zooms in', z)
+await key('Meta', 'Digit0', '1')
+await page.keyboard.down('Control'); await page.mouse.wheel({ deltaY: -100 }); await page.keyboard.up('Control')
+z = await zoomAfter((v) => v === '1.1'); check(z === '1.1', 'Ctrl+wheel up zooms in', z)
+await page.keyboard.down('Control'); for (let i = 0; i < 10; i++) await page.mouse.wheel({ deltaY: -5 }); await page.keyboard.up('Control')
+const pz = +(await zoomAfter((v) => +v > 1.3 && +v < 2.1)); check(pz > 1.3 && pz < 2.1, 'pinch (small ctrl-wheel deltas) zooms smoothly', pz)
+await key('Control', 'Digit0', '1'); await key('Control', 'Equal', '1.1'); await key('Control', 'Equal', '1.25'); z = await key('Control', 'Equal', '1.5') // 150%
+check(z === '1.5', 'at 150%', z)
 // context menu opens at the pointer
 const row = await page.$('.commit-row:nth-child(2)'); const rb = await row.boundingBox()
 const cx = Math.round(rb.x + 300), cy = Math.round(rb.y + rb.height / 2)
@@ -162,7 +177,7 @@ const mr = await page.$eval('.menu', (m) => { const r = m.getBoundingClientRect(
 check(Math.abs(mr.x - cx) < 6 || mr.x + mr.w <= 1500, 'menu placed at the pointer', JSON.stringify({ cx, cy, mr }))
 check(mr.x >= 0 && mr.x + mr.w <= 1500 + 1 && mr.y >= 0 && mr.y + mr.h <= 900 + 1, 'menu inside the window')
 await page.screenshot({ path: path.join(SHOTS, 'zoom-150-menu.png') })
-await page.keyboard.press('Escape'); await sleep(200)
+await page.keyboard.press('Escape'); await until(async () => !(await exists('.menu')), 'menu closed')
 // tooltip next to its button
 const btn = await page.evaluateHandle(() => [...document.querySelectorAll('button[title]')].find((b) => !b.textContent.trim() && b.getBoundingClientRect().width > 0)); const bb = await btn.boundingBox()
 for (let i = 0; i < 4 && !(await page.$('.tip.on')); i++) { // a redraw under a resting pointer takes the tooltip with it
@@ -196,7 +211,7 @@ check(Math.abs((await sideAt()).x - s0.x) < 3, 'double-click puts the sidebar ba
 // remembered after reload
 await page.reload({ waitUntil: 'domcontentloaded' }); await until(() => page.$$eval('.commit-row', (r) => r.length >= 3), 'graph rows again')
 check((await zoomOf()) === '1.5', 'zoom kept after reload', await zoomOf())
-await key('Control', 'Digit0')
+await key('Control', 'Digit0', '1')
 check(consoleErrors.length === 0, 'no page errors', consoleErrors.join(' | '))
 } catch (e) { console.log('ERROR', e.stack); results.push([false, 'crash']) } finally { await browser?.close(); try { rmSync(root, { recursive: true, force: true }) } catch {} }
 console.log(results.filter((r) => r[0]).length + '/' + results.length + ' passed')

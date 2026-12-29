@@ -14,6 +14,15 @@ process.env.GIT_CONFIG_NOSYSTEM = '1'
 const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim()
 let fails = 0
 const ok = (c, n, x = '') => (c || fails++, console.log(`${c ? 'PASS' : 'FAIL'} ${n}${!c && x ? ' :: ' + x : ''}`))
+// A Detach tidies its folder after it returns, out of reach of the caller: count the tidyings that
+// finished, and wait for the next one (with a deadline) where a check reads what the tidying left.
+let prunes = 0
+const prune0 = fsx.prune
+fsx.prune = async (...a) => { try { return await prune0(...a) } finally { prunes++ } }
+const tidiedAfter = async (n, what, ms = 15000) => {
+  for (const end = Date.now() + ms; prunes <= n && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20))
+  if (prunes <= n) ok(false, `the tidying after ${what} finished within ${ms / 1000} s`)
+}
 const handlers = {}
 const orca = { panels: { handle: (n, f) => (handlers[n] = f), post() {} }, host: { has: () => false, call: async () => ({}) }, commands: { register() {} }, events: { on() {} }, log() {} }
 // An editor set where Orca started must not win over the worker's own (issue #13): `false` fails
@@ -570,8 +579,9 @@ try {
       const rr = fresh('tidy-race')
       const sheetB = { kind: 'commit', hash: g(rr, 'rev-parse', 'HEAD') }
       const keyB = worker.tabKey(rr, sheetB)
+      const n0 = prunes
       const first = await handlers['tab.detach']({ repo: rr, sheet: sheetB, label: 'B' })
-      await new Promise((r) => setTimeout(r, 300)) // its own tidying done
+      await tidiedAfter(n0, 'the first Detach of B')
       const rm0 = fsx.rm
       const touch0 = fsx.touch
       let release
@@ -589,10 +599,10 @@ try {
         ok(started, 'the tidying removes the old file (the race below is real)', JSON.stringify({ aDone }))
         if (started) {
           const pb = handlers['tab.detach']({ repo: rr, sheet: sheetB, label: 'B' })
-          await new Promise((r) => setTimeout(r, 200)) // B sent while the removal is held
+          await new Promise((r) => setTimeout(r, 200)) // B sent while the removal is held (its repository's paths are known, so it queues at once: a later timer cannot come first)
           release()
           const again = await Promise.race([pb, late(5000)])
-          await new Promise((r) => setTimeout(r, 300))
+          await tidiedAfter(prunes, 'the second Detach of B') // A's tidying ran before B; B's own runs after it
           ok(again && again.file === first.file && fs.existsSync(again.file), 'a Detach sent while the tidying removes its old file still leaves its file there', JSON.stringify({ again: again?.file, there: again && fs.existsSync(again.file) }))
         } else release() // the race was not reached: nothing may stay held
         if (fs.existsSync(first.file)) {
@@ -604,10 +614,11 @@ try {
             if (f === first.file) for (let i = 0; i < 25 && !rmAsked; i++) await new Promise((r) => setTimeout(r, 20))
             return touch0(f, ...a)
           }
+          const n1 = prunes
           const pc = handlers['tab.detach']({ repo: rr, sheet: { kind: 'mrDetail', number: 2 }, label: 'C' })
           const pt = handlers['tab.touch']({ repo: rr, key: keyB })
           const [, touched] = await Promise.race([Promise.all([pc, pt]), late(5000).then(() => [null, { timedOut: true }])])
-          await new Promise((r) => setTimeout(r, 900))
+          await tidiedAfter(n1, 'the Detach of C')
           ok(touched.touched && fs.existsSync(first.file), 'a touch sent during a Detach keeps the file it marks as used', JSON.stringify({ touched, there: fs.existsSync(first.file) }))
         } else ok(false, 'a touch sent during a Detach keeps the file it marks as used (not run: the file B left is gone)')
       } finally {
@@ -684,6 +695,7 @@ try {
     const lock = path.join(rw, '.git', 'index.lock')
     fs.writeFileSync(lock, '')
     const waiting = handlers.git({ op: 'rewordLast', repo: rw, args: { message: 'wrong one', expect: atLock } }).then(() => null, (e) => e)
+    // time for reword to meet the lock. Too short cannot fail it wrongly: reword then sees HEAD moved before its first try
     await new Promise((r) => setTimeout(r, 120))
     const landed = g(rw, 'commit-tree', `${atLock}^{tree}`, '-p', atLock, '-m', 'landed meanwhile')
     g(rw, 'update-ref', 'HEAD', landed)
@@ -1025,8 +1037,9 @@ try {
       fs.lutimesSync(path.join(cd, 'old.gitgraph'), new Date(Date.now() - 30 * DAY), new Date(Date.now() - 30 * DAY))
     }
     const csheet = { kind: 'commit', hash: g(rc, 'rev-parse', 'HEAD') }
+    const n2 = prunes
     const dc = await handlers['tab.detach']({ repo: rc, sheet: csheet, label: 'Commit c' })
-    for (let i = 0; i < 100 && fs.existsSync(old); i++) await new Promise((r) => setTimeout(r, 20)) // tidied after the tab opens
+    await tidiedAfter(n2, 'the Detach of commit c') // tidied after the tab opens
     ok(!fs.existsSync(old) && fs.existsSync(mid) && fs.existsSync(day) && fs.existsSync(dc.file) && fs.existsSync(other), 'detach removes only tab files unused over 7 days (R9-S1)', JSON.stringify(fs.readdirSync(cd)))
     ok(fs.existsSync(outFile), 'an old link in the tab folder is not followed')
     const bad = mk('bad 0000000004.gitgraph', 30 * DAY)
@@ -1043,8 +1056,9 @@ try {
     }
     let dbad
     try {
+      const n3 = prunes
       dbad = await handlers['tab.detach']({ repo: rc, sheet: { kind: 'commit', hash: 'f'.repeat(40) }, label: 'Commit f' }).then((x) => x, (e) => e)
-      await new Promise((r) => setTimeout(r, 400)) // the tidying runs after the tab opens: let it meet the busy file
+      if (dbad?.opened) await tidiedAfter(n3, 'the Detach of commit f') // the tidying runs after the tab opens: let it meet the busy file
     } finally {
       fsx.rm = rm
     }
