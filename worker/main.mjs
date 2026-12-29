@@ -1134,7 +1134,7 @@ export async function commitGraphOnce(repo, common) {
     if (busy || has(P.join(common, 'info', 'grafts')) || has(P.join(common, 'gc.pid')) || has(P.join(obj, 'maintenance.lock'))) return false
     if (has(P.join(info, 'commit-graph')) || has(P.join(info, 'commit-graphs')) || has(P.join(info, 'commit-graph.lock'))) return false
     await fsp.access(has(info) ? info : obj, fsp.constants.W_OK)
-    const count = +(await out(['rev-list', '--count', ...ALL_REFS])) || 0
+    const count = +(await out(['rev-list', '--count', `--max-count=${testHooks.commitGraphMin ?? COMMIT_GRAPH_MIN}`, ...ALL_REFS])) || 0
     if (count < (testHooks.commitGraphMin ?? COMMIT_GRAPH_MIN)) return false
     for (let waited = 0; localGits > 0; waited += 250) {
       if (waited > 30_000) return false
