@@ -85,7 +85,7 @@ jobs:
 
   suite:
     needs: plan
-    name: ${{ matrix.suite }} ${{ matrix.os != 'windows-latest' && matrix.os || '' }} (${{ matrix.copy }})
+    name: ${{ matrix.suite }}${{ matrix.os != 'windows-latest' && format(' {0}', matrix.os) || '' }} (${{ matrix.copy }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
