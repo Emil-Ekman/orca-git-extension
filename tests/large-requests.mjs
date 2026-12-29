@@ -152,6 +152,10 @@ try {
       await call('reviews.detail', { ...it, url: `http://${host}/o/r/pull/2` })
       const ms = Date.now() - t0
       console.log('a small request opens in', ms, 'ms (the request itself answers after 300 ms, each list after 100 ms)')
+      // a request that is not there: an error, and the worker goes on (no unhandled rejection of its updated_at)
+      const missing = await call('reviews.detail', KIND === 'github' ? { ...it, url: `http://${host}/o/r/pull/999` } : { ...it, number: 999 }).then(() => null, (e) => e)
+      await new Promise((r) => setTimeout(r, 200))
+      ok(!!missing, 'a request that is not there is an error, and the worker keeps running')
       ok(smallLog.indexOf('list asked') >= 0 && smallLog.indexOf('list asked') < smallLog.indexOf('request answered'), 'a small request: the lists are asked before the request itself has answered', smallLog.join(', '))
     }
     log.length = 0
@@ -238,6 +242,10 @@ try {
       await call('reviews.detail', { ...it, number: 5, url: `http://${host}/group/proj/-/merge_requests/5` })
       const ms = Date.now() - t0
       console.log('a small request opens in', ms, 'ms (the request itself answers after 300 ms, each list after 100 ms)')
+      // a request that is not there: an error, and the worker goes on (no unhandled rejection of its updated_at)
+      const missing = await call('reviews.detail', KIND === 'github' ? { ...it, url: `http://${host}/o/r/pull/999` } : { ...it, number: 999 }).then(() => null, (e) => e)
+      await new Promise((r) => setTimeout(r, 200))
+      ok(!!missing, 'a request that is not there is an error, and the worker keeps running')
       ok(smallLog.indexOf('list asked') >= 0 && smallLog.indexOf('list asked') < smallLog.indexOf('request answered'), 'a small request: the lists are asked before the request itself has answered', smallLog.join(', '))
     }
     const d = await call('reviews.detail', it)

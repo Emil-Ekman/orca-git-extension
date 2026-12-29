@@ -5429,7 +5429,7 @@ async function reviewDetail(it) {
     const base = `/repos/${w.path}`
     // all together; a list's later pages wait for the request (its updated_at: read again only when it changed)
     const pr0 = get(`${base}/pulls/${w.number}`)
-    const all = (p) => forgePages(w, via, p, { stamp: pr0.then((x) => x?.updated_at || undefined) })
+    const all = (p) => forgePages(w, via, p, { stamp: pr0.then((x) => x?.updated_at || undefined, () => undefined) })
     const [pr, reviews, issueComments, lineComments, commits, meU] = await Promise.all([
       pr0,
       soft(all(`${base}/pulls/${w.number}/reviews`)),
@@ -5484,7 +5484,7 @@ async function reviewDetail(it) {
     }
   }
   const mr0 = gitlabGet(w, via, w.mr)
-  const stamp = mr0.then((x) => x?.updated_at || undefined)
+  const stamp = mr0.then((x) => x?.updated_at || undefined, () => undefined) // a failed read: no stamp, never an unhandled rejection
   const [mr, approvals, notes, commits, meU] = await Promise.all([
     mr0,
     soft(gitlabGet(w, via, `${w.mr}/approvals`)),
