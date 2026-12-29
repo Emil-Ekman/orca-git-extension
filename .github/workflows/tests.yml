@@ -180,6 +180,7 @@ jobs:
               run merge-queue node merge-queue.mjs
               run statusbar node statusbar.mjs
               run github-ratelimit node github-ratelimit.mjs
+              run large-requests node large-requests.mjs
               run login-safety node login-safety.mjs
               run pipelines-perf node pipelines-perf.mjs --check
               run graph-perf node graph-perf.mjs --check

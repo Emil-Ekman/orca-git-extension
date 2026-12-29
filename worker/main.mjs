@@ -2765,7 +2765,7 @@ async function readBodyBytes(res, max) {
 
 const whoCache = new Map() // API + host + the saved login → who that is
 /** Call the GitHub/GitLab REST API with the saved Git login. Resolves the JSON (or text with `raw`). */
-async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total } = {}) {
+async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total, link } = {}) {
   // who the saved login is: asked once per login for five minutes, whoever asks (a replaced login is another key)
   if (method === 'GET' && apiPath === '/user' && !accept && !raw && !total) {
     const cred = await gitCredential(where, cwd).catch(() => null)
@@ -2782,6 +2782,8 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total 
   } catch {}
   // total: GitLab's count of everything a list has (X-Total), with the first page
   if (total) return { json, total: +res.headers.get('x-total') || (Array.isArray(json) ? json.length : 0) }
+  // link: the page and its Link header (rel="last" says how many pages a list has)
+  if (link) return { json, link: res.headers.get('link') || '' }
   return json
 }
 
@@ -3061,6 +3063,49 @@ async function forgeCall(w, via, method, apiPath, body, cwd) {
   return forgeApi(w, method, apiPath.startsWith('/') ? apiPath : '/' + apiPath, { body, cwd })
 }
 
+/** One page of a list and its Link header, through gh/glab (`api -i`) or the saved Git login. */
+async function forgePage(w, via, apiPath, cwd) {
+  if (via !== 'cli') return forgeApi(w, 'GET', apiPath, { cwd, link: true })
+  const bin = w.kind === 'github' ? 'gh' : 'glab'
+  const r = await runProc(bin, ['api', '-i', '--hostname', w.host, '-X', 'GET', apiPath.replace(/^\//, '')], { cwd, timeout: 60_000 })
+  if (r.code !== 0) {
+    const msg = (r.stderr || r.stdout).trim().split('\n').slice(-3).join('\n') || `${bin} api failed`
+    throw Object.assign(new GitError(msg), CLI_NOT_FOUND.test(r.stderr + r.stdout) ? { status: 404 } : {})
+  }
+  // the status line and headers, a blank line, then the body
+  const out = String(r.stdout)
+  const cut = out.search(/\r?\n\r?\n/)
+  const head = cut < 0 ? '' : out.slice(0, cut)
+  const text = cut < 0 ? out : out.slice(cut).trim()
+  let json = null
+  try {
+    json = text ? JSON.parse(text) : null
+  } catch {}
+  return { json, link: head.match(/^link:\s*(.*)$/im)?.[1].trim() || '' }
+}
+
+/**
+ * Every page of a GitHub/GitLab list, 100 a page, at most `cap` pages. One request when it fits one
+ * page; the others, read together, only when the Link header names a last page. Past the cap the
+ * newest are kept: the last pages (lists that start with the oldest), or the first ones with
+ * `newestFirst`. `key` names the array of an answer that is an object ({ jobs: [...] }).
+ */
+async function forgePages(w, via, apiPath, { cap = 10, cwd, key, newestFirst = false } = {}) {
+  const at = (n) => forgePage(w, via, `${apiPath}${apiPath.includes('?') ? '&' : '?'}per_page=100${n > 1 ? `&page=${n}` : ''}`, cwd)
+  const items = (r) => {
+    const x = key ? r?.json?.[key] : r?.json
+    return Array.isArray(x) ? x : []
+  }
+  const first = await at(1)
+  const lastUrl = first.link.split(',').find((p) => /rel="?last"?/.test(p)) || ''
+  const last = +(lastUrl.match(/[?&]page=(\d+)/)?.[1] || 1)
+  if (last < 2) return items(first)
+  const wanted = newestFirst ? [2, Math.min(cap, last)] : [Math.max(2, last - cap + 1), last]
+  const rest = await Promise.all(Array.from({ length: Math.max(0, wanted[1] - wanted[0] + 1) }, (_, i) => at(wanted[0] + i)))
+  const pages = !newestFirst && last > cap ? rest : [first, ...rest]
+  return Object.assign(pages.flatMap(items), { more: last > cap })
+}
+
 const PERSON = /^[\w.-]{1,100}$/
 /** People of the project who can be assignees/reviewers, plus who "me" is and the project's MR defaults. */
 async function mrPeople(repo, { query = '' } = {}) {
@@ -3098,7 +3143,7 @@ async function mrPeople(repo, { query = '' } = {}) {
   }
   if (w.kind === 'github') {
     const [list, me] = await Promise.all([
-      forgeCall(w, via, 'GET', `/repos/${w.path}/assignees?per_page=100`, null, repo).catch(() => []),
+      forgePages(w, via, `/repos/${w.path}/assignees`, { cwd: repo, cap: 5 }).catch(() => []),
       forgeCall(w, via, 'GET', '/user', null, repo).catch(() => null)
     ])
     const people = (Array.isArray(list) ? list : []).map((u) => ({ id: u.id, username: u.login, name: u.name || u.login, avatar: u.avatar_url || '' }))
@@ -3320,8 +3365,8 @@ async function pipelineJobs(repo, { id, project }) {
   if (w.kind === 'bitbucket') return bitbucketSteps(w, repo, id).catch(pipeGone)
   id = pipeId(id)
   if (w.kind === 'github') {
-    const r = await forgeCall(w, via, 'GET', `/repos/${w.path}/actions/runs/${id}/jobs?per_page=100`, null, repo).catch(pipeGone)
-    return (r?.jobs || []).map((j) => ({
+    const jobs = await forgePages(w, via, `/repos/${w.path}/actions/runs/${id}/jobs`, { cwd: repo, key: 'jobs' }).catch(pipeGone)
+    return (jobs || []).map((j) => ({
       id: j.id,
       name: j.name,
       stage: j.workflow_name || 'jobs',
@@ -3331,7 +3376,7 @@ async function pipelineJobs(repo, { id, project }) {
       steps: (j.steps || []).map((s) => ({ name: s.name, state: PIPE_STATE(s.status, s.status === 'completed' ? s.conclusion : s.status) }))
     }))
   }
-  const list = await forgeCall(w, via, 'GET', `/projects/${projectPath(w.path)}/pipelines/${id}/jobs?per_page=100&include_retried=false`, null, repo).catch(pipeGone)
+  const list = await forgePages(w, via, `/projects/${projectPath(w.path)}/pipelines/${id}/jobs?include_retried=false`, { cwd: repo }).catch(pipeGone)
   return (Array.isArray(list) ? list : [])
     .map((j) => ({ id: j.id, name: j.name, stage: j.stage, state: PIPE_STATE(j.status), duration: j.duration ? Math.round(j.duration) : null, url: j.web_url, allowFailure: !!j.allow_failure }))
     .sort((a, b) => a.id - b.id)
@@ -5061,7 +5106,7 @@ async function reviewApprovals(it) {
   if (it.provider === 'bitbucket') return it.approvedCount == null ? null : { myApproved: !!it.myApproved, approvedCount: it.approvedCount, approvalsRequired: null }
   const { w, via } = await itemTarget(it)
   if (w.kind === 'github') {
-    const list = await forgeCall(w, via, 'GET', `/repos/${w.path}/pulls/${w.number}/reviews?per_page=100`)
+    const list = await forgePages(w, via, `/repos/${w.path}/pulls/${w.number}/reviews`)
     const latest = new Map()
     for (const r of Array.isArray(list) ? list : []) if (r.user?.login && r.state !== 'COMMENTED' && r.state !== 'PENDING') latest.set(r.user.login, r.state)
     return { myApproved: !!it.me && latest.get(it.me) === 'APPROVED', approvedCount: [...latest.values()].filter((s) => s === 'APPROVED').length, approvalsRequired: null }
@@ -5321,13 +5366,14 @@ async function reviewDetail(it) {
   if (w.kind === 'bitbucket') return bitbucketDetail(w, it)
   if (w.kind === 'github') {
     const get = (p) => forgeCall(w, via, 'GET', p)
+    const all = (p) => forgePages(w, via, p)
     const base = `/repos/${w.path}`
     const [pr, reviews, issueComments, lineComments, commits, meU] = await Promise.all([
       get(`${base}/pulls/${w.number}`),
-      soft(get(`${base}/pulls/${w.number}/reviews?per_page=100`)),
-      soft(get(`${base}/issues/${w.number}/comments?per_page=100`)),
-      soft(get(`${base}/pulls/${w.number}/comments?per_page=100`)),
-      soft(get(`${base}/pulls/${w.number}/commits?per_page=100`)),
+      soft(all(`${base}/pulls/${w.number}/reviews`)),
+      soft(all(`${base}/issues/${w.number}/comments`)),
+      soft(all(`${base}/pulls/${w.number}/comments`)),
+      soft(all(`${base}/pulls/${w.number}/commits`)),
       soft(get('/user'))
     ])
     if (!pr) throw new GitError('could not read the pull request')
@@ -5378,8 +5424,8 @@ async function reviewDetail(it) {
   const [mr, approvals, notes, commits, meU] = await Promise.all([
     gitlabGet(w, via, w.mr),
     soft(gitlabGet(w, via, `${w.mr}/approvals`)),
-    soft(gitlabGet(w, via, `${w.mr}/notes?sort=desc&order_by=created_at&per_page=100`)),
-    soft(gitlabGet(w, via, `${w.mr}/commits?per_page=100`)),
+    soft(forgePages(w, via, `/${w.mr}/notes?sort=desc&order_by=created_at`, { newestFirst: true })),
+    soft(forgePages(w, via, `/${w.mr}/commits`, { newestFirst: true })),
     soft(gitlabGet(w, via, 'user'))
   ])
   if (!mr) throw new GitError('could not read the merge request')
@@ -5489,6 +5535,42 @@ function gitlabChangeDiff(c) {
   return lines.join('\n')
 }
 
+// gh pr diff / GitHub's diff media type refuses a pull request past its size (HTTP 406, "too_large")
+const GH_DIFF_TOO_BIG = /\b406\b|too_large|diff exceeded the maximum/i
+/**
+ * A GitHub pull request's diff from its files, 100 a page (GitHub lists 3,000 at most), for one too
+ * large for the diff media type. A changed file without a patch (too large, or binary) is in cutFiles.
+ */
+async function ghFilesDiff(w, via) {
+  const files = await forgePages(w, via, `/repos/${w.path}/pulls/${w.number}/files`, { cap: 30 })
+  const change = (f) => ({ old_path: f.previous_filename || f.filename, new_path: f.filename, new_file: f.status === 'added', deleted_file: f.status === 'removed', renamed_file: f.status === 'renamed', diff: f.patch || '' })
+  return {
+    diff: files.map((f) => gitlabChangeDiff(change(f))).join('\n'),
+    cut: !!files.more,
+    cutFiles: files.filter((f) => !f.patch && f.changes > 0).map((f) => f.filename)
+  }
+}
+
+// GitLab servers that do not know /diffs (before 15.7): asked through /changes from then on
+const noDiffsApi = new Set()
+/**
+ * A merge request with its changes, as /changes answered it: the request itself and /diffs, 100
+ * files a page (GitLab deprecated /changes in 15.7; it gives up on large ones). A server without
+ * /diffs (its 404 while the request itself was read) is remembered and asked through /changes.
+ */
+async function gitlabDiffs(w, via) {
+  const server = `${w.protocol}://${w.host}`
+  if (noDiffsApi.has(server)) return gitlabGet(w, via, `${w.mr}/changes`)
+  const [mr, diffs] = await Promise.all([gitlabGet(w, via, w.mr), forgePages(w, via, `/${w.mr}/diffs`, { cap: 30 }).catch((e) => e)])
+  if (!mr) return null
+  if (diffs instanceof Error) {
+    if (diffs.status !== 404) throw diffs
+    noDiffsApi.add(server)
+    return gitlabGet(w, via, `${w.mr}/changes`)
+  }
+  return { ...mr, changes: diffs, overflow: !!diffs.more }
+}
+
 /** A pull/merge request's title, description and diff, from its service. */
 async function reviewMaterial(it) {
   const { w, via } = await itemTarget(it)
@@ -5503,16 +5585,17 @@ async function reviewMaterial(it) {
         runProc('gh', ['pr', 'view', it.url, '--json', 'title,body,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner'], { timeout: 60_000 }),
         runProc('gh', ['pr', 'diff', it.url], { timeout: 90_000 })
       ])
-      if (diff.code !== 0) throw new GitError(diff.stderr.trim() || 'gh could not read the diff')
+      const big = diff.code !== 0 && GH_DIFF_TOO_BIG.test(diff.stderr + diff.stdout)
+      if (diff.code !== 0 && !big) throw new GitError(diff.stderr.trim() || 'gh could not read the diff')
       const v = jsonOf(view) || {}
       const headRepo = v.headRepositoryOwner?.login && v.headRepository?.name ? `${v.headRepositoryOwner.login}/${v.headRepository.name}` : null
-      return { title: v.title || '', body: v.body || '', source: v.headRefName, target: v.baseRefName, diff: diff.stdout, headSha: v.headRefOid, headRepo }
+      return { title: v.title || '', body: v.body || '', source: v.headRefName, target: v.baseRefName, diff: diff.stdout, headSha: v.headRefOid, headRepo, ...(big ? await ghFilesDiff(w, via) : {}) }
     }
     const p = `/repos/${w.path}/pulls/${w.number}`
-    const [v, diff] = await Promise.all([forgeApi(w, 'GET', p), forgeApi(w, 'GET', p, { accept: 'application/vnd.github.diff', raw: true })])
-    return { title: v.title || '', body: v.body || '', source: v.head?.ref, target: v.base?.ref, diff, headSha: v.head?.sha, headRepo: v.head?.repo?.full_name || null }
+    const [v, diff] = await Promise.all([forgeApi(w, 'GET', p), forgeApi(w, 'GET', p, { accept: 'application/vnd.github.diff', raw: true }).catch((e) => (e.status === 406 ? null : Promise.reject(e)))])
+    return { title: v.title || '', body: v.body || '', source: v.head?.ref, target: v.base?.ref, diff, headSha: v.head?.sha, headRepo: v.head?.repo?.full_name || null, ...(diff === null ? await ghFilesDiff(w, via) : {}) }
   }
-  const m = await gitlabGet(w, via, `${w.mr}/changes`)
+  const m = await gitlabDiffs(w, via)
   if (!m) throw new GitError('could not read the merge request')
   const rawChanges = m.changes || []
   const diff = rawChanges.map(gitlabChangeDiff).join('\n')
