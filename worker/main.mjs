@@ -1682,7 +1682,7 @@ export function runProc(name, args, { cwd, input, timeout = 60_000, env, raw = f
   return new Promise((resolve) => {
     let child
     try {
-      child = spawnProgram(bin, args, { cwd, windowsHide: true, env: withEnv(env) })
+      child = spawnProgram(bin, args, { cwd, windowsHide: true, env: withEnv(env), group: tree })
     } catch (e) {
       return resolve({ code: -1, stdout: raw ? Buffer.alloc(0) : '', stderr: e.message })
     }
