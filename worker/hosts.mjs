@@ -101,7 +101,7 @@ export function collect(bin, argv, { cwd, env, input, timeout = 30_000, signal, 
     let child
     try {
       // a stand-in written in Node (tests, on any OS: Windows cannot run a #!/bin/sh one) runs with Node
-      child = spawnProgram(bin, argv, { cwd: cwd || undefined, windowsHide: true, env })
+      child = spawnProgram(bin, argv, { cwd: cwd || undefined, windowsHide: true, env, group: tree })
     } catch (e) {
       return resolve({ code: null, out: Buffer.alloc(0), err: '', killedFor: null, spawnError: e })
     }
@@ -225,18 +225,57 @@ function cmdWord(s) {
   return /^[\w\-.=:/\\,+@]+$/.test(s) ? s : `"${s}"`
 }
 const systemExe = (exe) => path.join(process.env.SystemRoot || process.env.windir || 'C:\\Windows', 'System32', exe)
+// The groups of programs still running (Linux, macOS). A program that leads its own group no longer
+// gets a signal sent to the worker's group, so they are stopped when the worker ends: on its exit, on
+// SIGTERM, SIGINT or SIGHUP, and when its IPC channel closes. A SIGKILL to the worker cannot be caught.
+const groups = new Set()
+const stopGroups = () => {
+  for (const pid of groups)
+    try {
+      process.kill(-pid, 'SIGTERM')
+    } catch {}
+  groups.clear()
+}
+let watching = false
+function watchExit() {
+  if (watching) return
+  watching = true
+  process.on('exit', stopGroups)
+  process.on('disconnect', stopGroups)
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    const on = () => {
+      stopGroups()
+      process.removeListener(sig, on)
+      // nobody else listens: end as the signal would have ended the worker without us (same exit status)
+      if (!process.listenerCount(sig)) process.kill(process.pid, sig)
+    }
+    process.on(sig, on)
+  }
+}
 /**
  * Start a program by its full path (see findProgram); throws ENOENT when there is none. A .cmd or
  * .bat file runs through cmd.exe, from System32, with the path and each argument quoted.
  */
-export function spawnProgram(bin, args, opts = {}) {
+export function spawnProgram(bin, args, { group = false, ...opts } = {}) {
+  // group (Linux, macOS): the program leads a process group of its own, so that stopProgram reaches
+  // what it starts as well
+  const own = group && process.platform !== 'win32'
+  if (own) opts.detached = true
+  const mark = (c) => {
+    if (!own || !c.pid) return c
+    c.gcGroup = true
+    watchExit()
+    groups.add(c.pid)
+    c.once('exit', () => groups.delete(c.pid))
+    return c
+  }
   // a stand-in written in Node (tests, on any OS) runs with Node
-  if (/\.mjs$/.test(bin) && absoluteDir(bin)) return spawn(process.execPath, [bin, ...args], { ...opts, shell: false })
+  if (/\.mjs$/.test(bin) && absoluteDir(bin)) return mark(spawn(process.execPath, [bin, ...args], { ...opts, shell: false }))
   const full = programPath(bin, opts.env || process.env)
   if (!full) throw Object.assign(new Error(`spawn ${bin} ENOENT`), { code: 'ENOENT' })
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(full))
     return spawn(systemExe('cmd.exe'), ['/d', '/s', '/c', `"${[full, ...args].map(cmdWord).join(' ')}"`], { ...opts, shell: false, windowsVerbatimArguments: true })
-  return spawn(full, args, { ...opts, shell: false })
+  return mark(spawn(full, args, { ...opts, shell: false }))
 }
 /** How long a stopped program's pipes may stay open before we answer without them. */
 export const STOP_GRACE = 1500
@@ -250,8 +289,9 @@ export function release(child) {
  * a .cmd tool runs through cmd.exe, git runs git-remote-https or ssh, and those would go on (holding
  * our pipes open). So the whole tree goes, by taskkill from System32, and only while our child is still
  * running, so that a process number used again by now is never hit. `kill()` follows in any case.
- * Elsewhere `kill()` (SIGTERM) as before: npm's tools are the program itself there, not a wrapper,
- * and git cleans up after itself (its lock files, the helpers it started) on SIGTERM.
+ * Elsewhere SIGTERM goes to the program's own process group (spawnProgram with `group`), again only
+ * while our child still runs: git does take its lock files away on SIGTERM, but not the helpers it
+ * started (git-remote-http went on waiting on the server, seen on Linux). Without a group, `kill()`.
  */
 export function stopProgram(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return
@@ -260,7 +300,15 @@ export function stopProgram(child) {
       child.kill()
     } catch {}
   }
-  if (process.platform !== 'win32' || !child.pid) return kill()
+  if (process.platform !== 'win32') {
+    if (child.gcGroup && child.pid) {
+      try {
+        return process.kill(-child.pid, 'SIGTERM')
+      } catch {}
+    }
+    return kill()
+  }
+  if (!child.pid) return kill()
   let tk
   try {
     tk = spawn(systemExe('taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', env: baseEnv() })
