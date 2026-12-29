@@ -8,7 +8,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import http from 'node:http'
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
+import { promisify } from 'node:util'
 const systemExe = (exe) => path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', exe)
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
@@ -147,11 +148,12 @@ const t = setInterval(() => {
     await new Promise((r) => srv.on('listening', r))
     const url = `http://127.0.0.1:${srv.address().port}/x`
     // our git processes, by the address only this test uses: Git's cmd\git.exe, the real git, git-remote-http
-    const ours = () => execFileSync(systemExe('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-Command', `Get-CimInstance Win32_Process | ? { $_.CommandLine -like '*${url}*' } | % { $_.ProcessId }`], { encoding: 'utf8', windowsHide: true }).split(/\s+/).filter(Boolean).map(Number).filter((p) => p !== process.pid)
+    // asked asynchronously: a synchronous wait here would hold back the worker's own timer and count in its time
+    const ours = async () => (await promisify(execFile)(systemExe('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-Command', `Get-CimInstance Win32_Process | ? { $_.CommandLine -like '*${url}*' } | % { $_.ProcessId }`], { encoding: 'utf8', windowsHide: true })).stdout.split(/\s+/).filter(Boolean).map(Number).filter((p) => p !== process.pid)
     t0 = Date.now()
     const gitRun = hosts.collect('git', ['ls-remote', url], { timeout: 4000, what: 'git ls-remote', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })
     await new Promise((r) => setTimeout(r, 1200))
-    const below = ours()
+    const below = await ours()
     const r9 = await gitRun
     const ms9 = Date.now() - t0
     srv.close()
