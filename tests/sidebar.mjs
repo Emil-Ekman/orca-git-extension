@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import puppeteer from 'puppeteer-core'
+import { pathWithoutForgeClis } from './no-forge-cli.mjs'
 
 const PLUGIN = process.argv[2]
 const SHOTS = process.argv[3]
@@ -22,7 +23,7 @@ process.env.GIT_CONTROL_ORCA_BIN = fileURLToPath(new URL('./fake-orca.mjs', impo
 process.env.GIT_CONTROL_GH_BIN = path.join(root, 'no-gh')
 process.env.GIT_CONTROL_GLAB_BIN = path.join(root, 'no-glab')
 // Hide gh/glab: the test must never reach the person's real GitHub/GitLab accounts.
-process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => { try { return statSync(path.join(d, b)).isFile() } catch { return false } })).join(path.delimiter)
+process.env.PATH = pathWithoutForgeClis()
 process.env.GITX_NO_BROWSER = '1'
 let browser = null
 const results = []
@@ -1550,6 +1551,52 @@ try {
       release()
       handlers['repo.resolve'] = resolve
       await page.keyboard.press('Escape')
+    }
+  })
+  await step('the picker leaves out a plain folder workspace, keeps every other row and the one open now (issue 51)', async () => {
+    const resolve = handlers['repo.resolve']
+    const bot = path.join(root, 'bot-home')
+    mkdirSync(bot, { recursive: true })
+    let plain = true
+    let focused = repo
+    const rows = (named) => [
+      { id: 'w-app', kind: 'worktree', path: repo, branch: 'main', ...(named ? { repoName: 'app', main: true } : {}) },
+      { id: 'w-other', kind: 'worktree', path: repo2, branch: 'topic', ...(named ? { repoName: 'app', main: false } : {}) },
+      { id: 'w-bot', kind: 'folder', path: bot, name: 'bot-home', ...(plain ? { plain: true } : {}) },
+      { id: 'w-holder', kind: 'folder', path: root, name: 'holder-folder' },
+      { id: 'w-sub', kind: 'folder', path: path.join(repo, 'sub'), name: 'sub-of-app', ...(named ? { repoName: 'app', main: false } : {}) }
+    ]
+    handlers['repo.resolve'] = async ({ focusOnly }) => ({ focused, workspaces: rows(!focusOnly) })
+    const items = () => page.$$eval('.menu button', (b) => b.map((e) => e.textContent.trim()))
+    const reopen = async () => {
+      await page.keyboard.press('Escape')
+      await page.evaluate(() => window.workspaceChanged())
+      await new Promise((r) => setTimeout(r, 300))
+      await page.click('#repoBtn')
+      await until(() => page.$('.menu'), 'menu')
+      await new Promise((r) => setTimeout(r, 300))
+      return items()
+    }
+    try {
+      let list = await reopen() // the quick list, drawn before names come
+      if (list.some((x) => x.includes('bot-home'))) throw new Error('plain folder in the quick menu: ' + JSON.stringify(list))
+      list = await reopen() // the named list
+      if (list.some((x) => x.includes('bot-home'))) throw new Error('plain folder in the named menu: ' + JSON.stringify(list))
+      for (const want of ['main', 'topic', 'holder-folder', 'sub-of-app', 'Follow focused workspace'])
+        if (!list.some((x) => x.includes(want))) throw new Error(`row ${want} missing: ` + JSON.stringify(list))
+      // the focused workspace is the plain folder: its row stays (it is the one open now)
+      focused = bot
+      await until(async () => (await reopen()).some((x) => x.includes('bot-home')), 'focused plain folder keeps its row', 4000)
+      // it became a repository (git init): shown again without a restart
+      focused = repo
+      await reopen()
+      plain = false
+      await until(async () => (await reopen()).some((x) => x.includes('bot-home')), 'a folder made a repository is shown again', 4000)
+    } finally {
+      handlers['repo.resolve'] = resolve
+      await page.keyboard.press('Escape')
+      await page.evaluate(() => window.workspaceChanged())
+      await until(() => page.$eval('#repoName', (el) => el.textContent === 'app'), 'back on app')
     }
   })
   await step('the picker keeps worktree groups across a focus check', async () => {
